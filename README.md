@@ -60,6 +60,23 @@ the broker.
 - `fmt: "none"` means a relying party cannot distinguish a software authenticator from a
   hardware one. That is what makes this work, and it is worth knowing.
 
+## Install
+
+```bash
+git clone https://github.com/Maximilian-Maag/omarchy-passkey-broker ~/Work/omarchy-passkey-broker
+cd ~/Work/omarchy-passkey-broker
+./install.sh
+```
+
+Idempotent: re-run it after `git pull`. It installs `passkey-broker.service` as a
+`systemd --user` unit, the CLI wrappers into `~/.local/bin`, and the rendered
+qutebrowser bridge as a Greasemonkey script in both userscript directories. No root —
+everything it writes is under your own home.
+
+Requirements: a FIDO2 token that lists `rk` (resident keys) for the hardware backend, or
+`fprintd` with an enrolled fingerprint for the software one; `libfido2`; and qutebrowser
+for the bridge. `omarchy-passkey-broker status` reports which backends are usable.
+
 ## Usage
 
     passkey-broker status          # is the daemon running, and which build?

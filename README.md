@@ -164,3 +164,13 @@ The full harness is shared with the other Omarchy plugins (`tools/` is vendored 
 - The daemon takes the token PIN from its environment (`PASSKEY_TOKEN_PIN`); when that is
   unset and the token has a client PIN, it prompts once via `systemd-ask-password` and caches
   the value (see *The token's PIN*). `PASSKEY_BROKER_NO_PROMPT=1` disables prompting.
+
+## Uninstall
+
+```bash
+bash install.sh --uninstall
+```
+
+Disables and removes the `passkey-broker.service` user unit, the CLI wrappers on
+`PATH`, and the rendered qutebrowser bridge in both greasemonkey directories — each
+only while it is still the copy this installer wrote — then the plugin copy itself.

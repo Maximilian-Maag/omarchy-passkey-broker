@@ -8,6 +8,7 @@ rather than allowed to kill the daemon.
 """
 import json
 import pathlib
+import socket
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ import webauthn_core as w  # noqa: E402
 from backend_software import SoftwareBackend  # noqa: E402
 from backend_token import TokenBackend  # noqa: E402
 from broker import PasskeyBroker  # noqa: E402
-from broker_server import BrokerServer  # noqa: E402
+from broker_server import BrokerServer, _Handler  # noqa: E402
 from broker_store import CredentialStore  # noqa: E402
 from broker_verify import NullVerifier  # noqa: E402
 
@@ -127,6 +128,58 @@ class Routing(ServerCase):
         except urllib.error.HTTPError as exc:
             self.assertEqual(exc.code, 400)
             exc.close()
+
+    @staticmethod
+    def _raw(port, headers, body=b""):
+        """One request over a bare socket, so Content-Length can lie the way a client's can."""
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(headers + b"\r\n\r\n" + body)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        return data
+
+    @staticmethod
+    def _status(resp):
+        # http.server answers HTTP/1.0 unless it is told otherwise, so read the code, not the version
+        return int(resp.split(b"\r\n", 1)[0].split()[1])
+
+    def _post_raw(self, length_header, body=b""):
+        headers = (b"POST /list HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                   b"X-Broker-Token: " + TOKEN.encode() + b"\r\n"
+                   b"Content-Length: " + length_header + b"\r\n"
+                   b"Connection: close")
+        return self._raw(self.server.port, headers, body)
+
+    def test_the_body_cap_is_pinned(self):
+        # the two tests below follow the constant, so they cannot see it move; the cap is a
+        # security number and is asserted here by value, not by reference
+        self.assertEqual(_Handler.MAX_BODY_BYTES, 64 * 1024)
+
+    def test_a_body_exactly_at_the_cap_is_read(self):
+        """The cap is a ceiling, not the first refusal: exactly MAX_BODY_BYTES is accepted, so a
+        one-byte padding of the constant must show up as a refusal above it."""
+        cap = _Handler.MAX_BODY_BYTES
+        payload = b'{"a":1}' + b" " * (cap - 7)
+        self.assertEqual(len(payload), cap)
+        resp = self._post_raw(str(cap).encode(), payload)
+        self.assertEqual(self._status(resp), 200, resp[:120])
+
+    def test_a_body_one_byte_over_the_cap_is_refused(self):
+        # a client that announces more than the cap is refused before the body is read, so a
+        # mutation that raises the cap by one hands it exactly the room it asked for
+        over = _Handler.MAX_BODY_BYTES + 1
+        # the body is sent too: a mutant that raises the cap by one would read it and answer 200,
+        # so announcing the length alone is not enough to catch that (the read would just time out)
+        resp = self._post_raw(str(over).encode(), b'{"a":1}' + b" " * (over - 7))
+        self.assertEqual(self._status(resp), 400, resp[:120])
+
+    def test_a_negative_length_is_refused(self):
+        resp = self._post_raw(b"-1")
+        self.assertEqual(self._status(resp), 400, resp[:120])
 
     def test_bad_json(self):
         req = urllib.request.Request(self.base + "/list", data=b"{not json",
@@ -361,6 +414,15 @@ class Has(ServerCase):
         status, body = self.has("example.com", "https://attacker.test")
         self.assertEqual(status, 403)
         self.assertEqual(body["error"], "origin_mismatch")
+        self.assertIs(body["ok"], False)
+
+    def test_an_allowed_read_says_ok_true(self):
+        # the bridge reads `ok` before it reads `has`; a refusal shape here would silently
+        # switch the override off for a site that does have a credential
+        self.create("example.com")
+        status, body = self.has("example.com")
+        self.assertEqual(status, 200)
+        self.assertIs(body["ok"], True)
 
     def test_missing_host_is_refused(self):
         status, _ = self.has("", "https://example.com")

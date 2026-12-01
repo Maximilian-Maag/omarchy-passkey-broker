@@ -273,12 +273,15 @@
     }
 
     function daemonReachable() {
-        // probeHealthy() is a page request too, so a strict Content-Security-Policy refuses it
-        // even while the daemon is up. A build that carries the baked lists was rendered by a
-        // live daemon, so trust that: a port that has since died rejects visibly with a
-        // NotAllowedError, which is what the caller already handles.
-        if (probeHealthy()) { return true; }
-        return !!(CONFIG.port && CONFIG.blocked && CONFIG.has);
+        // Only a page that can ACTUALLY reach the daemon may have its WebAuthn patched, and only
+        // the page's own probe can answer that. The baked lists were allowed to stand in for it,
+        // on the reasoning that a strict Content-Security-Policy refuses the probe while the
+        // daemon is up — but that is exactly backwards: on such a site the loopback origin is
+        // unreachable whether the daemon is alive or not, so no ceremony can ever complete there.
+        // Patching anyway turned every attempt into "broker unreachable" and swallowed the one
+        // path that could still work — the engine driving a real security key. Stripe's
+        // `connect-src` (no loopback) is the case that proved it.
+        return probeHealthy();
     }
 
     function siteFlags() {
@@ -320,9 +323,11 @@
         // Leave the page EXACTLY as found where the daemon says the bridge may not operate.
         var flags = siteFlags();
         if (!flags || !flags.install) { return false; }
-        // Only claim a platform authenticator when the daemon is actually reachable; a page
-        // that asks first must not be steered into a ceremony we cannot serve.
-        if (daemonReachable()) { installPublicKeyCredentialStatics(); }
+        // ...and where this page cannot reach the daemon at all (a Content-Security-Policy that
+        // forbids the loopback origin). Patching there serves nothing: the ceremony would fail
+        // with "broker unreachable" instead of letting the engine drive a real security key.
+        if (!daemonReachable()) { return false; }
+        installPublicKeyCredentialStatics();
         // Patch CredentialsContainer.prototype, NOT the navigator instance: an own property on
         // navigator.credentials is the tell that gets a sign-in refused. Combined with the Proxy
         // in swapMethod, the page cannot tell the bridge is there.

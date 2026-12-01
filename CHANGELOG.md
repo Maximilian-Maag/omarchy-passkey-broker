@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A site whose Content-Security-Policy forbids the loopback origin is left native instead of
+  failing with "broker unreachable".** `daemonReachable()` let the baked site lists stand in for
+  the page's own probe, on the reasoning that a strict CSP refuses the probe while the daemon is
+  up. That is backwards: on such a site `http://127.0.0.1:<port>` is unreachable whether the daemon
+  is alive or not, so the bridge patched `navigator.credentials.create` and every registration died
+  in the transport — and the engine's own security-key path was lost with it. Adding a security key
+  on Stripe (`connect-src` with no loopback) is the case that proved it: three CSP refusals, one
+  "broker unreachable". The probe now decides alone, and where it is refused the page keeps its
+  native WebAuthn.
+
 ## 1.2.12
 
 ### Fixed

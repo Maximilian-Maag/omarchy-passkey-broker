@@ -524,10 +524,34 @@ test('get() reaches the broker for a baked host with no probe at all', async () 
     assert.strictEqual(requests.filter((r) => r.url.endsWith('/authenticate')).length, 1);
 });
 
-test('a strict CSP does not defeat the platform-authenticator claim', () => {
-    const { bridge } = loadBridge(BAKED, () => ({}), { csp: true });
+test('a strict CSP leaves the page native even when the baked policy allows the site', () => {
+    // The baked lists only say "the bridge MAY operate on this host". Whether it CAN is the
+    // page's own probe: a CSP that forbids the loopback origin refuses every request, alive
+    // daemon or not, so a patched ceremony could only ever fail with "broker unreachable" and
+    // the engine's own security-key path was lost with it.
+    const { bridge, navigator } = loadBridge(BAKED, () => ({}), { csp: true });
+    assert.strictEqual(bridge.siteFlags().install, true, 'the baked policy does allow the host');
     assert.strictEqual(bridge.probeHealthy(), false, 'the page probe is refused');
-    assert.strictEqual(bridge.daemonReachable(), true, 'the baked policy still vouches for it');
+    assert.strictEqual(bridge.daemonReachable(), false, 'so the daemon is not reachable from here');
+    assert.strictEqual(bridge.install(), false, 'and the page is left untouched');
+    assert.strictEqual(typeof navigator.credentials.create, 'function');
+    assert.match(String(navigator.credentials.create), /nativeCreate/,
+                 'create() is still the engine\'s own');
+});
+
+test('a CSP page is never told its passkey broker is unreachable', async () => {
+    // The symptom that produced this rule: Stripe's connect-src has no loopback origin, the
+    // bridge patched create() anyway, and the registration died with "broker unreachable".
+    const { bridge, requests } = loadBridge(BAKED, () => ({}), { csp: true });
+    const settled = await bridge.create({ publicKey: { challenge: new Uint8Array([1]),
+                                                       rp: { id: 'example.com' } } })
+        .then(() => 'resolved', (e) => 'rejected: ' + e.message);
+    // create() is the bridge's own function, so calling it directly still talks to the broker;
+    // what matters is that install() never routed the PAGE here.
+    assert.match(settled, /broker unreachable/);
+    assert.strictEqual(bridge.install(), false);
+    assert.strictEqual(requests.filter((r) => r.url.endsWith('/register')).length, 1,
+                       'only the direct call reached /register, never a page ceremony');
 });
 
 test('with a CSP but no baked policy the bridge falls back to probing, as before', () => {

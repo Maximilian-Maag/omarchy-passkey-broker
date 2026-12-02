@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Fixed
+- **The daemon keeps its port across restarts, so a live browser keeps working.** The port is baked
+  into the browser userscript, and binding a fresh one on every start quietly killed every passkey
+  ceremony in a running browser — measured here: two restarts moved it 39039 → 44907 and only
+  re-rendering the script *and* restarting the browser brought it back. Precedence is now the
+  caller, then `PASSKEY_BROKER_PORT`, then the port used last time; a port that is genuinely taken
+  still falls back to a free one rather than keeping the daemon down.
 - **A page whose loopback origin a CSP blocks is refused instead of left waiting.** Leaving such a
   page native was the rule since 1.2.12, on the theory that the engine could still drive a security
   key. It cannot: qutebrowser 3.7 has no WebAuthn of its own, so a native ceremony never settles at

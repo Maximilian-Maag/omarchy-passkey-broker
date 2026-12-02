@@ -17,7 +17,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # tests/ (for 
 from _isolation import isolate  # noqa: E402
 
 setUpModule, tearDownModule = isolate()
-from broker_server import build_stamp  # noqa: E402
+from broker_server import BrokerServer, build_stamp  # noqa: E402
 
 
 def write(directory, name, mtime):
@@ -54,6 +54,77 @@ class BuildStamp(unittest.TestCase):
 
     def test_default_directory_is_the_bin_dir(self):
         self.assertTrue(build_stamp().startswith("b"))
+
+
+class PortStability(unittest.TestCase):
+    """The baked bridge port has to survive a daemon restart.
+
+    The port is baked into the browser userscript, so a daemon that binds a fresh one on every
+    start leaves a live browser talking to nothing — measured here: two restarts in a row moved it
+    39039 → 44907 and every passkey ceremony in the running qutebrowser was dead until the script
+    was re-rendered AND the browser restarted. Order of precedence: the caller, then
+    PASSKEY_BROKER_PORT, then the port used last time — and a port that is taken falls back
+    instead of keeping the daemon down.
+    """
+
+    class StubBroker:
+        store = None
+
+    def setUp(self):
+        self.servers = []
+        self.addCleanup(lambda: [s.stop() for s in self.servers])
+        self.addCleanup(lambda: os.environ.pop(BrokerServer.PORT_ENV, None))
+
+    def server(self, **kwargs):
+        srv = BrokerServer(self.StubBroker(), token="test-token", **kwargs)
+        self.servers.append(srv)
+        return srv
+
+    @staticmethod
+    def free_port():
+        import socket
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        return port
+
+    def test_the_remembered_port_is_reused_after_a_restart(self):
+        first = self.server()
+        port = first.start()
+        first.stop()
+        second = self.server()
+        self.assertEqual(second.start(), port, "the baked bridge port must still be right")
+
+    def test_the_environment_wins_over_the_remembered_port(self):
+        first = self.server()
+        first.start()
+        first.stop()
+        wanted = self.free_port()
+        os.environ[BrokerServer.PORT_ENV] = str(wanted)
+        self.assertEqual(self.server().start(), wanted)
+
+    def test_the_caller_wins_over_the_environment(self):
+        wanted = self.free_port()
+        os.environ[BrokerServer.PORT_ENV] = str(self.free_port())
+        self.assertEqual(self.server(port=wanted).start(), wanted)
+
+    def test_a_taken_port_falls_back_instead_of_keeping_the_daemon_down(self):
+        import socket
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        self.addCleanup(blocker.close)
+        os.environ[BrokerServer.PORT_ENV] = str(blocker.getsockname()[1])
+        port = self.server().start()
+        self.assertNotEqual(port, blocker.getsockname()[1], "the daemon must still come up")
+
+    def test_a_nonsense_environment_value_is_ignored(self):
+        first = self.server()
+        remembered = first.start()
+        first.stop()
+        os.environ[BrokerServer.PORT_ENV] = "not-a-port"
+        self.assertEqual(self.server().start(), remembered)
 
 
 if __name__ == "__main__":

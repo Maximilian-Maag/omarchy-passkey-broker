@@ -184,8 +184,11 @@ The full harness is shared with the other Omarchy plugins (`tools/` is vendored 
   registration and the CLI after `block`/`unblock`/`delete`, keeping the baked lists current. A
   build without them still falls back to the old probe.
 - The daemon takes the token PIN from its environment (`PASSKEY_TOKEN_PIN`); when that is
-  unset and the token has a client PIN, it prompts once via `systemd-ask-password` and caches
-  the value (see *The token's PIN*). `PASSKEY_BROKER_NO_PROMPT=1` disables prompting.
+  unset and the token has a client PIN, it prompts once — through the Omarchy menu's input mode
+  (see *The token's PIN*) — and caches the value. `PASSKEY_BROKER_NO_PROMPT=1` disables prompting.
+- The daemon **reuses its port** across restarts, because the port is baked into the browser
+  userscript: a fresh port on every start left a running browser talking to nothing. Set
+  `PASSKEY_BROKER_PORT` to pin one; a taken port still falls back to a free one.
 
 ## Uninstall
 

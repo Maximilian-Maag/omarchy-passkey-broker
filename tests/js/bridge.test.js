@@ -528,34 +528,32 @@ test('get() reaches the broker for a baked host with no probe at all', async () 
     assert.strictEqual(requests.filter((r) => r.url.endsWith('/authenticate')).length, 1);
 });
 
-test('a strict CSP leaves the page native even when the baked policy allows the site', () => {
+test('a strict CSP still decides against native WebAuthn, because native cannot work either', () => {
     // The baked lists only say "the bridge MAY operate on this host". Whether it CAN is the
     // page's own probe: a CSP that forbids the loopback origin refuses every request, alive
-    // daemon or not, so a patched ceremony could only ever fail with "broker unreachable" and
-    // the engine's own security-key path was lost with it.
+    // daemon or not. Such a page gets the explainer (see the next test) instead of being left
+    // native, because native is a promise that never settles in this browser.
     const { bridge, navigator } = loadBridge(BAKED, () => ({}), { csp: true });
     assert.strictEqual(bridge.siteFlags().install, true, 'the baked policy does allow the host');
     assert.strictEqual(bridge.probeHealthy(), false, 'the page probe is refused');
     assert.strictEqual(bridge.daemonReachable(), false, 'so the daemon is not reachable from here');
-    assert.strictEqual(bridge.install(), false, 'and the page is left untouched');
-    assert.strictEqual(typeof navigator.credentials.create, 'function');
-    assert.match(String(navigator.credentials.create), /nativeCreate/,
-                 'create() is still the engine\'s own');
+    assert.strictEqual(bridge.install(), true, 'the page is patched to explain, not left silent');
+    assert.doesNotMatch(String(navigator.credentials.create), /nativeCreate/);
 });
 
-test('a CSP page is never told its passkey broker is unreachable', async () => {
-    // The symptom that produced this rule: Stripe's connect-src has no loopback origin, the
-    // bridge patched create() anyway, and the registration died with "broker unreachable".
-    const { bridge, requests } = loadBridge(BAKED, () => ({}), { csp: true });
-    const settled = await bridge.create({ publicKey: { challenge: new Uint8Array([1]),
-                                                       rp: { id: 'example.com' } } })
+test('a page whose loopback origin a CSP blocks is refused immediately, not left hanging', async () => {
+    // The earlier rule left such a page native, on the theory that the engine could still drive a
+    // security key. It cannot: qutebrowser 3.7 has no WebAuthn at all, so a native ceremony never
+    // settles and the page waits in silence. A refusal that names the reason is the only outcome
+    // this page can be told about.
+    const { bridge, navigator, requests } = loadBridge(BAKED, () => ({}), { csp: true });
+    assert.strictEqual(bridge.install(), true, 'the page is patched to explain, not left silent');
+    const settled = await navigator.credentials.create({ publicKey: {
+        challenge: new Uint8Array([1]), rp: { id: 'example.com' } } })
         .then(() => 'resolved', (e) => 'rejected: ' + e.message);
-    // create() is the bridge's own function, so calling it directly still talks to the broker;
-    // what matters is that install() never routed the PAGE here.
-    assert.match(settled, /broker unreachable/);
-    assert.strictEqual(bridge.install(), false);
-    assert.strictEqual(requests.filter((r) => r.url.endsWith('/register')).length, 1,
-                       'only the direct call reached /register, never a page ceremony');
+    assert.match(settled, /blocks the local passkey broker/);
+    assert.strictEqual(requests.filter((r) => r.url.endsWith('/register')).length, 0,
+                       'no ceremony is sent where it cannot arrive');
 });
 
 test('with a CSP but no baked policy the bridge falls back to probing, as before', () => {

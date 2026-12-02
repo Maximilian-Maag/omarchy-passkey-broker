@@ -311,6 +311,20 @@
         } catch (e) { return null; }
     }
 
+    function installExplainer(reason) {
+        // A ceremony that cannot complete is turned into an immediate refusal that names the
+        // reason. `swapMethod` keeps the replacement looking native, so this stays invisible to
+        // a page that inspects the API — the difference is only that the promise settles.
+        var creds = window.navigator.credentials;
+        var proto = Object.getPrototypeOf(creds);
+        var refuse = function () {
+            return Promise.reject(new DOMException('passkey-broker: ' + reason, 'NotAllowedError'));
+        };
+        var okCreate = swapMethod(proto, 'create', refuse);
+        var okGet = swapMethod(proto, 'get', refuse);
+        return okCreate || okGet;
+    }
+
     function install(cfg) {
         if (cfg) { CONFIG = cfg; }
         if (!CONFIG.port || !window.navigator) { return false; }
@@ -320,9 +334,14 @@
         var flags = siteFlags();
         if (!flags || !flags.install) { return false; }
         // ...and where this page cannot reach the daemon at all (a Content-Security-Policy that
-        // forbids the loopback origin). Patching there serves nothing: the ceremony would fail
-        // with "broker unreachable" instead of letting the engine drive a real security key.
-        if (!daemonReachable()) { return false; }
+        // forbids the loopback origin). Nothing about a ceremony can work there, and leaving the
+        // page native does not make it work either: qutebrowser 3.7 has no WebAuthn of its own
+        // (measured: a native create() never settled, 168 s), so the page waits in silence until
+        // its own timeout. A refusal that says why is the lesser evil, and it is the only
+        // outcome the page can be told about.
+        if (!daemonReachable()) {
+            return installExplainer('this site blocks the local passkey broker');
+        }
         installPublicKeyCredentialStatics();
         // Patch CredentialsContainer.prototype, NOT the navigator instance: an own property on
         // navigator.credentials is the tell that gets a sign-in refused. Combined with the Proxy

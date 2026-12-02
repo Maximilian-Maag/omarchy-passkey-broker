@@ -33,27 +33,63 @@ PIN_ENV = "PASSKEY_TOKEN_PIN"
 # never taken from argv — argv is visible in `ps` and lands in shell history.
 NO_PROMPT_ENV = "PASSKEY_BROKER_NO_PROMPT"
 ASKPASS = "systemd-ask-password"
+# The Omarchy menu's input mode: a centred prompt that exists whenever the shell runs. Used
+# before askpass because askpass needs an agent, and a bare Omarchy session has none.
+MENU_INPUT = "omarchy-menu-input"
+SHELL_CLI = "omarchy-shell"
+PIN_PROMPT = "Passkey token PIN"
 ASKPASS_TIMEOUT = 120
 
 
-def _ask_password():
-    """Prompt the user for the token PIN via the desktop askpass helper, else return ``""``.
+def _ask(argv, timeout):
+    """(exit code, stdout) of a prompt helper; (-1, "") when it could not be run at all."""
+    import subprocess
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    return proc.returncode, (proc.stdout or "")
 
-    systemd-ask-password is the session-aware helper: it surfaces the prompt on the user's
-    desktop rather than on a terminal the daemon may not own, which is what a browser-driven
-    ceremony needs. No helper on PATH (a bare TTY-less service) means no prompt, not a hang.
+
+def _shell_alive():
+    """Whether the shell answers, i.e. whether its input menu can actually appear."""
+    import shutil
+    exe = shutil.which(SHELL_CLI)
+    return bool(exe) and _ask([exe, "-q", "shell", "ping"], 5)[0] == 0
+
+
+def _prompt_argv():
+    """The prompt this session can answer, as argv, or ``None`` when it offers none.
+
+    systemd-ask-password is the canonical helper, but it only works where a desktop agent
+    answers it — a bare Omarchy session has none, so the call sat for its whole timeout and
+    returned nothing, which reaches the relying party as a bare *"An error occurred"* on every
+    ceremony that needed the token's PIN. The Omarchy menu has an input mode that is there
+    while the shell runs, so it comes first — and only when the shell answers, because an
+    input menu that cannot be summoned must not become the reason no PIN is ever asked for.
+
+    Its field is not masked (the theme's row shows what is typed). That is the price of having
+    a prompt at all on this desktop, and it is still better than a prompt that times out.
     """
     import shutil
-    import subprocess
-    exe = shutil.which(ASKPASS)
-    if not exe:
+    if shutil.which(MENU_INPUT) and _shell_alive():
+        return [MENU_INPUT, PIN_PROMPT]
+    if shutil.which(ASKPASS):
+        return [ASKPASS, "--timeout=%d" % ASKPASS_TIMEOUT, PIN_PROMPT + ":"]
+    return None
+
+
+def _ask_password():
+    """Prompt the user for the token PIN with whatever helper this session offers, else ``""``.
+
+    The answer is cached for the daemon's lifetime by the caller; a cancel is an empty answer,
+    never a retry through a second helper.
+    """
+    argv = _prompt_argv()
+    if not argv:
         return ""
-    try:
-        proc = subprocess.run([exe, "--timeout=%d" % ASKPASS_TIMEOUT, "Passkey token PIN:"],
-                              capture_output=True, text=True, timeout=ASKPASS_TIMEOUT + 10)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    code, out = _ask(argv, ASKPASS_TIMEOUT + 10)
+    return out.strip() if code == 0 else ""
 
 
 class TokenError(Exception):
@@ -184,9 +220,9 @@ class TokenBackend:
         from fido2.ctap import CtapError
         if exc.code == CtapError.ERR.PUAT_REQUIRED and not had_token:
             return TokenError(
-                "the token requires a PIN to complete this ceremony; set %s and retry "
-                "(the local fingerprint check is not a substitute — the token does the UV)"
-                % PIN_ENV)
+                "the token requires a PIN to complete this ceremony, and none was entered; "
+                "retry and answer the prompt, or set %s (the local fingerprint check is not a "
+                "substitute — the token does the UV)" % PIN_ENV)
         if exc.code == CtapError.ERR.PIN_INVALID:
             return TokenError("the token rejected the PIN (PIN_INVALID)")
         if exc.code == CtapError.ERR.PIN_AUTH_BLOCKED:

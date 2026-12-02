@@ -3,6 +3,15 @@
 ## Unreleased
 
 ### Fixed
+- **A token's PIN is asked for through a prompt that exists on this desktop.** `systemd-ask-password`
+  is a socket with no agent behind it in a bare Omarchy session, so the call sat for its whole 120 s
+  timeout and answered nothing — and every ceremony that needed the PIN died as a bare *"An error
+  occurred"* at the relying party, with nothing on screen to say why. The prompt is now the menu's
+  input mode (`omarchy-menu-input`) whenever the shell answers, and askpass only where the menu is
+  absent; a cancel is a cancel and is not re-asked through a second helper. Verified against the
+  real key: `passkey-broker register --backend token` reaches the token instead of failing at the
+  prompt.
+
 - **A site whose Content-Security-Policy forbids the loopback origin is left native instead of
   failing with "broker unreachable".** `daemonReachable()` let the baked site lists stand in for
   the page's own probe, on the reasoning that a strict CSP refuses the probe while the daemon is

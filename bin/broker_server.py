@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -76,9 +77,28 @@ class _Handler(BaseHTTPRequestHandler):
         ("Access-Control-Max-Age", "600"),
     )
 
-    # Silence the default stderr logging: the daemon is not a chatty service.
+    # One line per request on stderr, which systemd turns into the journal. The daemon used to be
+    # completely silent, and a silent daemon cannot tell "the page never asked" from "the page
+    # asked and was refused" - and that difference is the whole of the user's symptom, "I clicked
+    # the passkey button and nothing happened". One line, no secrets: the query string is dropped
+    # except for `host`, because /has?host=... is the only query we take and the host is the part
+    # worth reading; the token travels in a header and never appears in a URL.
     def log_message(self, *args):
+        # Keep http.server's own line ("127.0.0.1 - - [..]") out of the journal: the line below
+        # carries the same facts without a timestamp duplicating journald's.
         pass
+
+    def log_request(self, code="-", size="-"):
+        parsed = None
+        host = ""
+        try:
+            parsed = urlparse(self.path)
+            host = (parse_qs(parsed.query or "").get("host") or [""])[0][:80]
+        except (ValueError, TypeError):
+            pass
+        target = (parsed.path if parsed else "-") + (f" host={host}" if host else "")
+        print(f"passkey-broker: {self.command} {target} -> {code}",
+              file=sys.stderr, flush=True)
 
     # ── plumbing ──────────────────────────────────────────────────────────────
 

@@ -33,31 +33,75 @@ PIN_ENV = "PASSKEY_TOKEN_PIN"
 # never taken from argv — argv is visible in `ps` and lands in shell history.
 NO_PROMPT_ENV = "PASSKEY_BROKER_NO_PROMPT"
 ASKPASS = "systemd-ask-password"
+# The Omarchy menu's input mode: a centred prompt that exists whenever the shell runs. Used
+# before askpass because askpass needs an agent, and a bare Omarchy session has none.
+MENU_INPUT = "omarchy-menu-input"
+SHELL_CLI = "omarchy-shell"
+PIN_PROMPT = "Passkey token PIN"
 ASKPASS_TIMEOUT = 120
 
 
-def _ask_password():
-    """Prompt the user for the token PIN via the desktop askpass helper, else return ``""``.
+def _ask(argv, timeout):
+    """(exit code, stdout) of a prompt helper; (-1, "") when it could not be run at all."""
+    import subprocess
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    return proc.returncode, (proc.stdout or "")
 
-    systemd-ask-password is the session-aware helper: it surfaces the prompt on the user's
-    desktop rather than on a terminal the daemon may not own, which is what a browser-driven
-    ceremony needs. No helper on PATH (a bare TTY-less service) means no prompt, not a hang.
+
+def _shell_alive():
+    """Whether the shell answers, i.e. whether its input menu can actually appear."""
+    import shutil
+    exe = shutil.which(SHELL_CLI)
+    return bool(exe) and _ask([exe, "-q", "shell", "ping"], 5)[0] == 0
+
+
+def _prompt_argv():
+    """The prompt this session can answer, as argv, or ``None`` when it offers none.
+
+    systemd-ask-password is the canonical helper, but it only works where a desktop agent
+    answers it — a bare Omarchy session has none, so the call sat for its whole timeout and
+    returned nothing, which reaches the relying party as a bare *"An error occurred"* on every
+    ceremony that needed the token's PIN. The Omarchy menu has an input mode that is there
+    while the shell runs, so it comes first — and only when the shell answers, because an
+    input menu that cannot be summoned must not become the reason no PIN is ever asked for.
+
+    Its field is not masked (the theme's row shows what is typed). That is the price of having
+    a prompt at all on this desktop, and it is still better than a prompt that times out.
     """
     import shutil
-    import subprocess
-    exe = shutil.which(ASKPASS)
-    if not exe:
+    if shutil.which(MENU_INPUT) and _shell_alive():
+        return [MENU_INPUT, PIN_PROMPT]
+    if shutil.which(ASKPASS):
+        return [ASKPASS, "--timeout=%d" % ASKPASS_TIMEOUT, PIN_PROMPT + ":"]
+    return None
+
+
+def _ask_password():
+    """Prompt the user for the token PIN with whatever helper this session offers, else ``""``.
+
+    The answer is cached for the daemon's lifetime by the caller; a cancel is an empty answer,
+    never a retry through a second helper.
+    """
+    argv = _prompt_argv()
+    if not argv:
         return ""
-    try:
-        proc = subprocess.run([exe, "--timeout=%d" % ASKPASS_TIMEOUT, "Passkey token PIN:"],
-                              capture_output=True, text=True, timeout=ASKPASS_TIMEOUT + 10)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    code, out = _ask(argv, ASKPASS_TIMEOUT + 10)
+    return out.strip() if code == 0 else ""
 
 
 class TokenError(Exception):
     """No usable token, or the token refused the operation."""
+
+
+class NoCredential(TokenError):
+    """The token answered, and holds nothing for this site.
+
+    Separate from a refusal: "no credential here" is an ordinary state (a passkey made
+    elsewhere, a site the user never enrolled with), not a failure to report as one.
+    """
 
 
 def _has_builtin_uv(ctap):
@@ -184,13 +228,15 @@ class TokenBackend:
         from fido2.ctap import CtapError
         if exc.code == CtapError.ERR.PUAT_REQUIRED and not had_token:
             return TokenError(
-                "the token requires a PIN to complete this ceremony; set %s and retry "
-                "(the local fingerprint check is not a substitute — the token does the UV)"
-                % PIN_ENV)
+                "the token requires a PIN to complete this ceremony, and none was entered; "
+                "retry and answer the prompt, or set %s (the local fingerprint check is not a "
+                "substitute — the token does the UV)" % PIN_ENV)
         if exc.code == CtapError.ERR.PIN_INVALID:
             return TokenError("the token rejected the PIN (PIN_INVALID)")
         if exc.code == CtapError.ERR.PIN_AUTH_BLOCKED:
             return TokenError("the token has blocked PIN authentication (too many attempts)")
+        if exc.code == CtapError.ERR.NO_CREDENTIALS:
+            return NoCredential("the token holds no credential for this site")
         return TokenError("token refused the ceremony: %s" % (exc,))
 
     def register(self, rp_id, client_data_bytes, user_handle=b"", uv=True):
@@ -259,3 +305,37 @@ class TokenBackend:
                                         assertion.signature, user_handle=handle)
         return {"sign_count": int(assertion.auth_data.counter),
                 "uv": bool(token)}, response
+
+    def authenticate_any(self, rp_id, client_data_bytes, allow_ids=None, uv=True):
+        """Sign with a credential the token holds, whether this broker created it or not.
+
+        A hardware key routinely carries passkeys made somewhere else — another browser,
+        another machine — and the broker has no record of them, nor does it need one: with an
+        allowList the token signs with the matching credential, with no allowList it returns
+        the discoverable credential for the rpId. The assertion is forwarded as-is, because the
+        relying party holds the public key and does the verifying.
+
+        Returns ({"uv": bool}, response); the credential id in the response is the token's.
+        """
+        from fido2.ctap import CtapError
+        client_data_hash = hashlib.sha256(client_data_bytes).digest()
+        allow = ([{"type": "public-key", "id": w.b64u_decode(i)} for i in allow_ids]
+                 if allow_ids else None)
+        with self._ctap() as ctap:
+            protocol, token = self._uv_params(ctap, self._effective_pin(ctap))
+            options = None
+            if not token and uv and _has_builtin_uv(ctap):
+                options = {"uv": True}
+            pin_uv_param, pin_uv_protocol = self._pin_auth(protocol, token, client_data_hash)
+            try:
+                assertion = ctap.get_assertion(rp_id, client_data_hash, allow_list=allow,
+                                               options=options,
+                                               pin_uv_param=pin_uv_param,
+                                               pin_uv_protocol=pin_uv_protocol)
+            except CtapError as exc:
+                raise self._explain(exc, token)
+        cred_id = bytes(assertion.credential["id"])
+        handle = assertion.user.get("id") if assertion.user else None
+        response = w.assertion_response(cred_id, bytes(assertion.auth_data), client_data_bytes,
+                                        assertion.signature, user_handle=handle)
+        return {"uv": bool(token) or bool(options)}, response

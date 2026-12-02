@@ -22,6 +22,7 @@ from _isolation import isolate  # noqa: E402
 
 setUpModule, tearDownModule = isolate()
 import webauthn_core as w  # noqa: E402
+import backend_token  # noqa: E402
 from backend_token import TokenBackend, TokenError, _has_builtin_uv  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
 from fido2.cose import ES256  # noqa: E402
@@ -50,10 +51,13 @@ class FakeAttestation:
 
 
 class FakeAssertion:
-    def __init__(self, auth_data, signature, user=None):
+    def __init__(self, auth_data, signature, user=None, credential=None):
         self.auth_data = auth_data
         self.signature = signature
         self.user = user
+        # CTAP2 returns the credential it signed with — for a pass-through the broker has no
+        # record to take the id from, so it comes from here.
+        self.credential = credential or {"id": b"token-cred-id", "type": "public-key"}
 
 
 class FakeCtap:
@@ -194,6 +198,22 @@ class PinPrompt(unittest.TestCase):
             prev = os.environ.pop(var, None)
             self.addCleanup(lambda v=var, p=prev: os.environ.__setitem__(v, p) if p is not None
                             else os.environ.pop(v, None))
+        # Which helper gets asked is PromptChoice's subject; here the askpass stub IS the
+        # prompt, so pin the choice instead of letting it depend on whether this machine
+        # happens to have the menu (a real prompt must never open during a test run).
+        p = mock.patch("backend_token._prompt_argv", side_effect=self._prompt_argv)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _prompt_argv(self):
+        """The askpass stub, but only while its directory is actually on PATH.
+
+        `PATH` is the thing under test in the no-helper case, so the stub must not win by
+        absolute path there — "no helper" has to mean no prompt.
+        """
+        stub = self.bindir / "systemd-ask-password"
+        dirs = os.environ.get("PATH", "").split(":")
+        return [str(stub), "--timeout=120", "Passkey token PIN:"] if str(self.bindir) in dirs else None
 
     def prompts(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
@@ -279,6 +299,36 @@ class Authenticate(unittest.TestCase):
         self.assertEqual(method, "get_assertion")
         self.assertEqual(rp_id, "example.com")
         self.assertEqual(allow[0]["id"], w.b64u_decode(rec["cred_id"]))
+
+
+class AuthenticateAny(unittest.TestCase):
+    def test_signs_with_credential_the_store_does_not_hold(self):
+        ctap = FakeCtap({"rk": True, "uv": True})
+        info, resp = TokenBackend(ctap=ctap).authenticate_any("example.com", CLIENT_GET)
+        self.assertTrue(info["uv"])
+        self.assertEqual(resp["id"], w.b64u_encode(b"token-cred-id"))
+        self.assertEqual(resp["response"]["authenticatorData"],
+                         w.b64u_encode(bytes(ctap.get_assertion("example.com", b"").auth_data)))
+
+    def test_allow_list_is_decoded_for_ctap(self):
+        ctap = FakeCtap()
+        TokenBackend(ctap=ctap).authenticate_any("example.com", CLIENT_GET, allow_ids=["Y2FsbA"])
+        method, rp_id, allow, options = ctap.calls[0]
+        self.assertEqual(allow, [{"type": "public-key", "id": b"call"}])
+
+    def test_empty_allow_list_reaches_ctap_as_none(self):
+        ctap = FakeCtap()
+        TokenBackend(ctap=ctap).authenticate_any("example.com", CLIENT_GET, allow_ids=None)
+        self.assertIsNone(ctap.calls[0][2])
+
+    def test_ctap_no_credentials_becomes_no_credential_error(self):
+        class EmptyKey(FakeCtap):
+            def get_assertion(self, *a, **k):
+                from fido2.ctap import CtapError
+                raise CtapError(CtapError.ERR.NO_CREDENTIALS)
+
+        with self.assertRaises(backend_token.NoCredential):
+            TokenBackend(ctap=EmptyKey()).authenticate_any("example.com", CLIENT_GET)
 
 
 class NoDevice(unittest.TestCase):
@@ -609,6 +659,68 @@ class Availability(unittest.TestCase):
 
         with mock.patch.object(builtins, "__import__", fake):
             self.assertFalse(TokenBackend().available())
+
+
+class PromptChoice(unittest.TestCase):
+    """Which helper the token PIN comes from, and that a missing one costs no wait.
+
+    Pinned bug: systemd-ask-password needs a desktop agent to answer it, and a bare Omarchy
+    session has none — so the call sat for its whole 120 s timeout and returned nothing, and
+    every token ceremony died at the relying party as a bare "An error occurred" with no way
+    to find out why. The menu's input mode is a prompt that actually appears here.
+    """
+
+    def patch(self, which, answers):
+        """Patch PATH lookups and the helper runner; return the recorded calls."""
+        calls = []
+
+        def run(argv, timeout):
+            calls.append((argv, timeout))
+            return answers.get(os.path.basename(argv[0]), (-1, ""))
+
+        for p in (mock.patch("shutil.which",
+                             side_effect=lambda name: "/usr/bin/" + name if name in which else None),
+                  mock.patch("backend_token._ask", side_effect=run)):
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def test_the_menu_prompt_is_used_when_the_shell_answers(self):
+        calls = self.patch({"omarchy-menu-input", "omarchy-shell"},
+                           {"omarchy-shell": (0, "ok\n"),
+                            "omarchy-menu-input": (0, "123456\n")})
+        self.assertEqual(backend_token._ask_password(), "123456")
+        self.assertEqual(os.path.basename(calls[0][0][0]), "omarchy-shell")   # liveness first
+        self.assertEqual(os.path.basename(calls[1][0][0]), "omarchy-menu-input")
+
+    def test_the_menu_gets_the_pin_prompt_text(self):
+        calls = self.patch({"omarchy-menu-input", "omarchy-shell"},
+                           {"omarchy-shell": (0, "ok\n"), "omarchy-menu-input": (0, "1\n")})
+        backend_token._ask_password()
+        self.assertEqual(calls[1][0][1], backend_token.PIN_PROMPT)
+
+    def test_a_dead_shell_falls_back_to_askpass(self):
+        calls = self.patch({"omarchy-menu-input", "omarchy-shell", "systemd-ask-password"},
+                           {"omarchy-shell": (1, ""), "systemd-ask-password": (0, "654321\n")})
+        self.assertEqual(backend_token._ask_password(), "654321")
+        self.assertEqual(os.path.basename(calls[-1][0][0]), "systemd-ask-password")
+
+    def test_a_cancel_does_not_ask_a_second_helper(self):
+        calls = self.patch({"omarchy-menu-input", "omarchy-shell", "systemd-ask-password"},
+                           {"omarchy-shell": (0, "ok\n"), "omarchy-menu-input": (1, "")})
+        self.assertEqual(backend_token._ask_password(), "")
+        self.assertEqual([os.path.basename(c[0][0]) for c in calls],
+                         ["omarchy-shell", "omarchy-menu-input"])
+
+    def test_no_helper_means_no_prompt_and_no_wait(self):
+        calls = self.patch(set(), {})
+        self.assertEqual(backend_token._ask_password(), "")
+        self.assertEqual(calls, [])
+
+    def test_the_answer_is_stripped(self):
+        self.patch({"omarchy-menu-input", "omarchy-shell"},
+                   {"omarchy-shell": (0, "ok\n"), "omarchy-menu-input": (0, " 42 \n")})
+        self.assertEqual(backend_token._ask_password(), "42")
 
 
 if __name__ == "__main__":

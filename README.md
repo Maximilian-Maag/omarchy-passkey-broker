@@ -105,10 +105,15 @@ argv (argv is visible in `ps` and in shell history):
 
     PASSKEY_TOKEN_PIN=123456 passkey-broker register --rp-id example.com --backend token
 
-When the environment value is **unset** and the token advertises a client PIN, a browser-driven
-ceremony prompts once through `systemd-ask-password` (the session-aware helper, so the prompt
-appears on the desktop rather than on a terminal the daemon may not own) and caches the answer
-for the daemon's lifetime. A token with no client PIN is never prompted, and
+When the environment value is **unset** and the token advertises a client PIN, a ceremony
+prompts once and caches the answer for the daemon's lifetime. The prompt is the **Omarchy
+menu's input mode** (`omarchy-menu-input`) whenever the shell answers, and
+`systemd-ask-password` only where the menu is absent: the helper needs a desktop agent to
+answer it, a bare Omarchy session has none, and the call then sat for its whole timeout and
+returned nothing — which reached the relying party as a bare *"An error occurred"* on every
+ceremony that needed the PIN, with nothing on screen to explain it. The menu's field is not
+masked (the theme's input row shows what is typed), so `PASSKEY_TOKEN_PIN` remains the way to
+keep the PIN off the screen entirely. A token with no client PIN is never prompted, and
 `PASSKEY_BROKER_NO_PROMPT=1` forbids prompting entirely — for a headless service, where no
 helper exists and the call simply proceeds without a PIN.
 

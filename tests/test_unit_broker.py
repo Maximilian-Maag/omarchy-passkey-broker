@@ -25,13 +25,26 @@ CD = w.b64u_encode(w.client_data("webauthn.create", "Y2hhbGxlbmdl", "https://exa
 
 
 class StubBackend:
-    def __init__(self, name, uv_seen=None, self_verifies=False):
+    def __init__(self, name, uv_seen=None, self_verifies=False, available=False):
         self.name = name
         self.calls = []
         self._uv_seen = uv_seen
+        self._available = available
         # A token authenticator verifies the user itself (its PIN), so the broker must not
         # additionally demand the local fingerprint for it.
         self.self_verifies = self_verifies
+
+    def available(self):
+        """Whether a device is attached. Stubbed off by default so the no-credential case stays
+        the plain no-credential case."""
+        return self._available
+
+    def authenticate_any(self, rp_id, client_data, allow_ids=None, uv=True):
+        """Sign with a credential the token holds but this store has no record of."""
+        self.calls.append(("authenticate_any", rp_id, allow_ids, uv))
+        return {"uv": True}, {"id": "token-cred", "rawId": "token-cred", "type": "public-key",
+                              "response": {"clientDataJSON": "x", "authenticatorData": "y",
+                                           "signature": "z"}}
 
     def register(self, rp_id, client_data, user_handle=b"", uv=True):
         self.calls.append(("register", rp_id, uv))
@@ -125,6 +138,58 @@ class Authenticate(unittest.TestCase):
     def test_no_credential(self):
         self.assertEqual(broker().authenticate("example.com", CD)["error"], "no_credential")
 
+    def test_a_credential_the_store_never_saw_signs_on_the_token(self):
+        """The ordinary hardware-key case: the passkey was made in another browser, so the store
+        has nothing, and the token signs. Nothing may be written to the store for it."""
+        token = StubBackend("token", available=True)
+        b = broker(backends={"token": token})
+        r = b.authenticate("example.com", CD)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["backend"], "token")
+        self.assertEqual(r["credential"]["id"], "token-cred")
+        self.assertTrue(r["user_verified"], "the token did the UV")
+        self.assertEqual(token.calls, [("authenticate_any", "example.com", None, True)])
+        self.assertEqual(b.list_credentials(), [], "a forwarded assertion stores nothing")
+
+    def test_the_rp_allow_list_reaches_the_token(self):
+        token = StubBackend("token", available=True)
+        b = broker(backends={"token": token})
+        b.authenticate("example.com", CD, allow_ids=["aWQx"])
+        self.assertEqual(token.calls[0][2], ["aWQx"])
+
+    def test_an_empty_allow_list_is_the_discoverable_credential(self):
+        """None, not []: CTAP2 reads an empty allowList as "use the discoverable credential",
+        while a list that merely happens to be empty would be a request for nothing."""
+        token = StubBackend("token", available=True)
+        b = broker(backends={"token": token})
+        b.authenticate("example.com", CD, allow_ids=None)
+        self.assertIsNone(token.calls[0][2])
+
+    def test_no_token_means_no_credential_not_an_error(self):
+        b = broker(backends={"token": StubBackend("token", available=False)})
+        r = b.authenticate("example.com", CD)
+        self.assertEqual(r["error"], "no_credential")
+
+    def test_a_token_with_nothing_for_the_site_is_no_credential(self):
+        class EmptyToken(StubBackend):
+            def authenticate_any(self, rp_id, client_data, allow_ids=None, uv=True):
+                from backend_token import NoCredential
+                raise NoCredential("the token holds no credential for this site")
+
+        b = broker(backends={"token": EmptyToken("token", available=True)})
+        self.assertEqual(b.authenticate("example.com", CD)["error"], "no_credential")
+
+    def test_a_token_fault_is_reported_as_token_error(self):
+        class FaultyToken(StubBackend):
+            def authenticate_any(self, rp_id, client_data, allow_ids=None, uv=True):
+                from backend_token import TokenError
+                raise TokenError("the token requires a PIN")
+
+        b = broker(backends={"token": FaultyToken("token", available=True)})
+        r = b.authenticate("example.com", CD)
+        self.assertEqual(r["error"], "token_error")
+        self.assertIn("PIN", r["detail"])
+
     def test_authenticate_without_verification(self):
         """verify=False makes the verification result None, and the user_verified computation
         must still handle that rather than dereferencing None."""
@@ -171,6 +236,16 @@ class Authenticate(unittest.TestCase):
                       "sign_count": 0})
         b.authenticate("example.com", CD)
         self.assertEqual(b.store.load("a")["sign_count"], 1)
+
+
+    def test_has_credential_for_subdomain_and_exact_match(self):
+        b = broker()
+        b.store.save({"cred_id": "c1", "rp_id": "example.com", "backend": "software"})
+        self.assertTrue(b.has_credential_for("example.com"))
+        self.assertTrue(b.has_credential_for("sub.example.com"))
+        self.assertFalse(b.has_credential_for("other.com"))
+        self.assertFalse(b.has_credential_for("notexample.com"))
+        self.assertFalse(b.has_credential_for(""))
 
 
 class Listing(unittest.TestCase):

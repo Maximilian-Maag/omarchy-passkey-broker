@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+- **The daemon logs one line per request, so "the button did nothing" can be told apart from "the
+  page never asked".** Every route answers with a code but said nothing about it, and the refusal
+  case (`403`) and the silent case (no request at all) looked identical in the journal — which is
+  exactly the ambiguity a passkey that does not react produces. Each request now writes one line
+  to stderr (the journal): method, route, host, status. Nothing else: the query string is dropped
+  except `host`, and the token only ever travels in a header, so no secret can reach the log.
+
 ### Fixed
 - **The daemon keeps its port across restarts, so a live browser keeps working.** The port is baked
   into the browser userscript, and binding a fresh one on every start quietly killed every passkey

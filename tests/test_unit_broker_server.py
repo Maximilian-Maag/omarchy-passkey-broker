@@ -6,6 +6,8 @@ a previous version is otherwise indistinguishable from a current one. That only 
 stamp is derived from the right files, so the source-file filter is tested against a controlled
 directory rather than the real one.
 """
+import contextlib
+import io
 import os
 import pathlib
 import sys
@@ -17,7 +19,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # tests/ (for 
 from _isolation import isolate  # noqa: E402
 
 setUpModule, tearDownModule = isolate()
-from broker_server import BrokerServer, build_stamp  # noqa: E402
+from broker_server import BrokerServer, _Handler, build_stamp  # noqa: E402
 
 
 def write(directory, name, mtime):
@@ -125,6 +127,44 @@ class PortStability(unittest.TestCase):
         first.stop()
         os.environ[BrokerServer.PORT_ENV] = "not-a-port"
         self.assertEqual(self.server().start(), remembered)
+
+
+class RequestLog(unittest.TestCase):
+    """The journal is the only witness when a page silently does nothing.
+
+    "I clicked the passkey button and nothing happened" has two causes that look identical from
+    the outside: the page never asked, or the page asked and the daemon refused. One line per
+    request separates them - and it must not carry a secret, so the query string is dropped
+    except for the host.
+    """
+
+    def line(self, path, command="GET"):
+        handler = object.__new__(_Handler)
+        handler.path = path
+        handler.command = command
+        buffer = io.StringIO()
+        with contextlib.redirect_stderr(buffer):
+            handler.log_request(200)
+        return buffer.getvalue().strip()
+
+    def test_a_request_shows_its_route_and_outcome(self):
+        self.assertEqual(self.line("/health"), "passkey-broker: GET /health -> 200")
+
+    def test_the_host_is_kept_because_that_is_what_the_bridge_asks(self):
+        self.assertEqual(self.line("/has?host=cloud.appwrite.io"),
+                         "passkey-broker: GET /has host=cloud.appwrite.io -> 200")
+
+    def test_no_other_query_value_reaches_the_log(self):
+        line = self.line("/has?host=discord.com&token=SEKRET")
+        self.assertNotIn("SEKRET", line)
+        self.assertNotIn("?", line)
+
+    def test_a_broken_query_still_logs_the_route(self):
+        self.assertEqual(self.line("/health?%%%"), "passkey-broker: GET /health -> 200")
+
+    def test_an_absurdly_long_host_is_cut(self):
+        line = self.line("/has?host=" + "a" * 500)
+        self.assertLess(len(line), 140)
 
 
 if __name__ == "__main__":

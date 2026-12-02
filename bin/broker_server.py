@@ -196,6 +196,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class BrokerServer:
+    PORT_ENV = "PASSKEY_BROKER_PORT"
+
     def __init__(self, broker, token=None, host="127.0.0.1", port=0):
         self.broker = broker
         self.host = host
@@ -264,8 +266,45 @@ class BrokerServer:
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    def _remembered_port(self):
+        """The port this daemon bound last time, or 0 when there was none.
+
+        The port is BAKED into the browser userscript, so a daemon that picks a fresh port on
+        every start silently breaks a live bridge: the browser keeps talking to a dead port, and
+        nothing short of re-rendering the script (then restarting the browser) can fix it. That is
+        not something a user should ever have to know. Reusing the last port keeps the baked one
+        correct across restarts; a port that is genuinely taken still falls back to a free one.
+        """
+        try:
+            data = json.loads(broker_paths.server_json_path().read_text(encoding="utf-8"))
+            port = int(data.get("port") or 0)
+        except (OSError, ValueError, TypeError):
+            return 0
+        return port if 0 < port < 65536 else 0
+
+    def _wanted_port(self):
+        """The port to try first: the caller's, the environment's, or the one used last time."""
+        if self.port:
+            return self.port
+        try:
+            env = int(os.environ.get(self.PORT_ENV) or 0)
+        except ValueError:
+            env = 0
+        if 0 < env < 65536:
+            return env
+        return self._remembered_port()
+
+    def _bind(self, port):
+        """Bind the wanted port, else any free one — a busy port must not keep the daemon down."""
+        try:
+            return ThreadingHTTPServer((self.host, port), _Handler)
+        except OSError:
+            if not port:
+                raise
+            return ThreadingHTTPServer((self.host, 0), _Handler)
+
     def start(self):
-        httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+        httpd = self._bind(self._wanted_port())
         httpd.daemon_threads = True
         httpd.booker = self  # not serialized; just keeps a reference for the handler
         httpd.broker = self.broker

@@ -126,18 +126,17 @@
 
     // ── the intercepted calls ────────────────────────────────────────────────
     //
-    // `nativeGet` is the engine's own assertion function, captured BEFORE the prototype is
-    // patched. `brokerHas` says whether the broker actually holds a credential for this host.
+    // Both calls go to the broker, and `get()` goes there even for a credential the broker
+    // never created: an existing security key's private key lives on the token, and the broker
+    // answers that case by letting the token sign (an allowList selects the credential, an
+    // empty one returns the discoverable credential for the rpId). Nothing is stored locally.
     //
-    // An EXISTING security key is precisely the case the broker cannot serve: its private key
-    // lives on the token, registered through another browser or a different machine, so the
-    // broker store has no record of it. Overriding get() unconditionally therefore swallows
-    // every such ceremony and fails it with NotAllowedError — measured: a YubiKey used as 2FA
-    // on discord.com became unusable the moment the bridge was installed there. So when the
-    // broker holds nothing for the site, get() defers to the engine, which drives the token
-    // itself (touch, and PIN where the key requires one).
-    var nativeGet = null;
-    var brokerHas = false;
+    // The earlier design deferred `get()` to the engine in that case, on the theory that the
+    // engine would "drive the token itself". It does not: qutebrowser 3.7 ships no WebAuthn at
+    // all — the UX request QtWebEngine raises is not even bound in PyQt6, so a native ceremony
+    // never settles. Measured on a loopback probe page: `create()` called, then nothing, 168 s
+    // later still pending, past its own 120 s timeout. Deferring therefore meant a silent hang
+    // instead of a sign-in, which is worse than a clear failure.
 
     function create(options) {
         return Promise.resolve().then(function () {
@@ -158,20 +157,11 @@
             });
         }).then(function (res) {
             if (!res.ok) { throw new DOMException('passkey-broker: ' + res.error, 'NotAllowedError'); }
-            // A passkey now exists for this host. A register-then-sign-in flow on the SAME page
-            // (no reload) must therefore reach the broker: leaving brokerHas false sent the next
-            // get() to the engine, which has no authenticator and hangs the sign-in.
-            brokerHas = true;
             return toPublicKeyCredential(res.credential);
         });
     }
 
     function get(options) {
-        // Nothing stored here for this site -> this is an existing credential somewhere else
-        // (the hardware itself). The engine can reach it; the broker cannot. Do not swallow it.
-        if (!brokerHas && nativeGet) {
-            return nativeGet.call(window.navigator.credentials, options);
-        }
         return Promise.resolve().then(function () {
             var pk = options && options.publicKey;
             if (!pk) { throw new DOMException('publicKey required', 'NotSupportedError'); }
@@ -185,7 +175,13 @@
                 verify: true
             });
         }).then(function (res) {
-            if (!res.ok) { throw new DOMException('passkey-broker: ' + res.error, 'NotAllowedError'); }
+            if (!res.ok) {
+                // `no_credential` here means neither the store nor the token holds anything for
+                // this site — say so, rather than handing a ceremony to an engine that cannot
+                // answer it and leaving the page waiting forever.
+                throw new DOMException('passkey-broker: ' + res.error +
+                                       (res.detail ? ' — ' + res.detail : ''), 'NotAllowedError');
+            }
             return toAssertionCredential(res.credential);
         });
     }
@@ -333,10 +329,8 @@
         // in swapMethod, the page cannot tell the bridge is there.
         var creds = window.navigator.credentials;
         var proto = Object.getPrototypeOf(creds);
-        // Capture the engine's getter BEFORE swapping (and only once: a re-install would
-        // otherwise capture our own Proxy and recurse), so get() can defer to it.
-        if (!nativeGet && typeof creds.get === "function") { nativeGet = creds.get; }
-        brokerHas = flags.has === true;
+        // Nothing of the engine's own is captured here: there is no native assertion path to
+        // defer to in this browser (see above).
         var okCreate = swapMethod(proto, "create", create);
         var okGet = swapMethod(proto, "get", get);
         return okCreate && okGet;

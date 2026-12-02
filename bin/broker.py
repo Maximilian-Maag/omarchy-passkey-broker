@@ -10,7 +10,7 @@ import os
 
 import webauthn_core as w
 from backend_software import SoftwareBackend
-from backend_token import PIN_ENV, TokenBackend, TokenError
+from backend_token import PIN_ENV, NoCredential, TokenBackend, TokenError
 from broker_sites import SitesPolicy
 from broker_store import CredentialStore, scrub
 from broker_verify import FprintdVerifier, VerifyResult
@@ -141,7 +141,7 @@ class PasskeyBroker:
             return {"ok": False, "error": "invalid_client_data"}
         candidates = self.store.for_rp(rp_id, allow_ids)
         if not candidates:
-            return {"ok": False, "error": "no_credential"}
+            return self._authenticate_with_token(rp_id, client_data, allow_ids, verify)
         # Prefer a hardware-backed credential when one exists: the key stays in the token, and
         # a fingerprint-gated software key is the fallback rather than the first choice.
         record = next((c for c in candidates if c.get("backend") != "software"), candidates[0])
@@ -160,6 +160,27 @@ class PasskeyBroker:
         self.store.save(record)
         return {"ok": True, "backend": record.get("backend"),
                 "user_verified": _uv_reported(updates, result),
+                "credential": response}
+
+    def _authenticate_with_token(self, rp_id, client_data, allow_ids, verify):
+        """Sign with a credential the key itself holds, when the store has none.
+
+        Not a repair path for a broken store — this is the ordinary shape of a hardware key:
+        the passkey was made in another browser or on another machine, so there is no record
+        here, and the broker only has to forward the token's assertion. Without it such a key
+        was unusable in this browser at all, because the engine has no WebAuthn of its own.
+        """
+        be = self._backend("token")
+        if not be.available():
+            return {"ok": False, "error": "no_credential"}
+        try:
+            info, response = be.authenticate_any(rp_id, client_data, allow_ids=allow_ids,
+                                                 uv=verify)
+        except NoCredential:
+            return {"ok": False, "error": "no_credential"}
+        except TokenError as exc:
+            return {"ok": False, "error": "token_error", "detail": str(exc)}
+        return {"ok": True, "backend": "token", "user_verified": bool(info.get("uv")),
                 "credential": response}
 
     def has_credential_for(self, host):

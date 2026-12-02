@@ -96,6 +96,14 @@ class TokenError(Exception):
     """No usable token, or the token refused the operation."""
 
 
+class NoCredential(TokenError):
+    """The token answered, and holds nothing for this site.
+
+    Separate from a refusal: "no credential here" is an ordinary state (a passkey made
+    elsewhere, a site the user never enrolled with), not a failure to report as one.
+    """
+
+
 def _has_builtin_uv(ctap):
     """Whether the token has BUILT-IN user verification (a fingerprint/face sensor).
 
@@ -227,6 +235,8 @@ class TokenBackend:
             return TokenError("the token rejected the PIN (PIN_INVALID)")
         if exc.code == CtapError.ERR.PIN_AUTH_BLOCKED:
             return TokenError("the token has blocked PIN authentication (too many attempts)")
+        if exc.code == CtapError.ERR.NO_CREDENTIALS:
+            return NoCredential("the token holds no credential for this site")
         return TokenError("token refused the ceremony: %s" % (exc,))
 
     def register(self, rp_id, client_data_bytes, user_handle=b"", uv=True):
@@ -295,3 +305,37 @@ class TokenBackend:
                                         assertion.signature, user_handle=handle)
         return {"sign_count": int(assertion.auth_data.counter),
                 "uv": bool(token)}, response
+
+    def authenticate_any(self, rp_id, client_data_bytes, allow_ids=None, uv=True):
+        """Sign with a credential the token holds, whether this broker created it or not.
+
+        A hardware key routinely carries passkeys made somewhere else — another browser,
+        another machine — and the broker has no record of them, nor does it need one: with an
+        allowList the token signs with the matching credential, with no allowList it returns
+        the discoverable credential for the rpId. The assertion is forwarded as-is, because the
+        relying party holds the public key and does the verifying.
+
+        Returns ({"uv": bool}, response); the credential id in the response is the token's.
+        """
+        from fido2.ctap import CtapError
+        client_data_hash = hashlib.sha256(client_data_bytes).digest()
+        allow = ([{"type": "public-key", "id": w.b64u_decode(i)} for i in allow_ids]
+                 if allow_ids else None)
+        with self._ctap() as ctap:
+            protocol, token = self._uv_params(ctap, self._effective_pin(ctap))
+            options = None
+            if not token and uv and _has_builtin_uv(ctap):
+                options = {"uv": True}
+            pin_uv_param, pin_uv_protocol = self._pin_auth(protocol, token, client_data_hash)
+            try:
+                assertion = ctap.get_assertion(rp_id, client_data_hash, allow_list=allow,
+                                               options=options,
+                                               pin_uv_param=pin_uv_param,
+                                               pin_uv_protocol=pin_uv_protocol)
+            except CtapError as exc:
+                raise self._explain(exc, token)
+        cred_id = bytes(assertion.credential["id"])
+        handle = assertion.user.get("id") if assertion.user else None
+        response = w.assertion_response(cred_id, bytes(assertion.auth_data), client_data_bytes,
+                                        assertion.signature, user_handle=handle)
+        return {"uv": bool(token) or bool(options)}, response

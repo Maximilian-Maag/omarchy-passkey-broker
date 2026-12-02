@@ -51,10 +51,13 @@ class FakeAttestation:
 
 
 class FakeAssertion:
-    def __init__(self, auth_data, signature, user=None):
+    def __init__(self, auth_data, signature, user=None, credential=None):
         self.auth_data = auth_data
         self.signature = signature
         self.user = user
+        # CTAP2 returns the credential it signed with — for a pass-through the broker has no
+        # record to take the id from, so it comes from here.
+        self.credential = credential or {"id": b"token-cred-id", "type": "public-key"}
 
 
 class FakeCtap:
@@ -296,6 +299,36 @@ class Authenticate(unittest.TestCase):
         self.assertEqual(method, "get_assertion")
         self.assertEqual(rp_id, "example.com")
         self.assertEqual(allow[0]["id"], w.b64u_decode(rec["cred_id"]))
+
+
+class AuthenticateAny(unittest.TestCase):
+    def test_signs_with_credential_the_store_does_not_hold(self):
+        ctap = FakeCtap({"rk": True, "uv": True})
+        info, resp = TokenBackend(ctap=ctap).authenticate_any("example.com", CLIENT_GET)
+        self.assertTrue(info["uv"])
+        self.assertEqual(resp["id"], w.b64u_encode(b"token-cred-id"))
+        self.assertEqual(resp["response"]["authenticatorData"],
+                         w.b64u_encode(bytes(ctap.get_assertion("example.com", b"").auth_data)))
+
+    def test_allow_list_is_decoded_for_ctap(self):
+        ctap = FakeCtap()
+        TokenBackend(ctap=ctap).authenticate_any("example.com", CLIENT_GET, allow_ids=["Y2FsbA"])
+        method, rp_id, allow, options = ctap.calls[0]
+        self.assertEqual(allow, [{"type": "public-key", "id": b"call"}])
+
+    def test_empty_allow_list_reaches_ctap_as_none(self):
+        ctap = FakeCtap()
+        TokenBackend(ctap=ctap).authenticate_any("example.com", CLIENT_GET, allow_ids=None)
+        self.assertIsNone(ctap.calls[0][2])
+
+    def test_ctap_no_credentials_becomes_no_credential_error(self):
+        class EmptyKey(FakeCtap):
+            def get_assertion(self, *a, **k):
+                from fido2.ctap import CtapError
+                raise CtapError(CtapError.ERR.NO_CREDENTIALS)
+
+        with self.assertRaises(backend_token.NoCredential):
+            TokenBackend(ctap=EmptyKey()).authenticate_any("example.com", CLIENT_GET)
 
 
 class NoDevice(unittest.TestCase):

@@ -422,18 +422,22 @@ test('install() reports the native credentials check', () => {
     assert.strictEqual(stripped.bridge.credentialsLookNative(), false);
 });
 
-// ── an existing security key must reach the ENGINE, not be swallowed by the broker ─────────
-// The broker only serves what IT registered. A key registered elsewhere lives on the token and
-// has no broker record, so get() must defer to the native implementation — otherwise every
-// existing key (a YubiKey used as 2FA, measured on discord.com) fails with NotAllowedError.
+// ── every get() reaches the BROKER ───────────────────────────────────────────────────────────
+// qutebrowser 3.7 ships no WebAuthn of its own: PyQt6 QWebEnginePage has no webAuthUxRequest, so
+// a native ceremony never settles (measured: a loopback create() hung for 168 s, past its own
+// timeout). Deferring get() to the engine therefore meant a silent hang instead of a sign-in.
+// Every get() must reach the broker, and the broker asks the token even when the local store
+// holds nothing for the site.
 
-test('get() defers to the native engine when the broker holds no credential for the host', async () => {
-    const { navigator, requests } = loadBridge(CFG, () => ({}), { has: false, install: true });
+test('get() reaches the broker even when the local store holds no credential for the host', async () => {
+    const { navigator, requests } = loadBridge(CFG, () => ({
+        body: { ok: false, error: 'no_credential' }
+    }), { has: false, install: true });
     await assert.rejects(
         () => navigator.credentials.get({ publicKey: { challenge: new Uint8Array([1]) } }),
-        /native get/);
-    assert.strictEqual(requests.filter((r) => r.url.includes('/authenticate')).length, 0,
-                       'the broker must not be asked for a credential it cannot have');
+        /passkey-broker: no_credential/);
+    assert.strictEqual(requests.filter((r) => r.url.includes('/authenticate')).length, 1,
+                       'the broker must be asked so it can let the token sign');
 });
 
 test('get() uses the broker when the broker holds a credential for the host', async () => {

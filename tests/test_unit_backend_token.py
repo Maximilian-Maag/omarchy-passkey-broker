@@ -13,6 +13,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -721,6 +723,207 @@ class PromptChoice(unittest.TestCase):
         self.patch({"omarchy-menu-input", "omarchy-shell"},
                    {"omarchy-shell": (0, "ok\n"), "omarchy-menu-input": (0, " 42 \n")})
         self.assertEqual(backend_token._ask_password(), "42")
+
+
+class FakeDevice:
+    """A CtapHidDevice handle as the backend sees it: it is entered and left, nothing more."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class SerialisedDeviceAccess(unittest.TestCase):
+    """One key, one CTAP channel, and one request per thread.
+
+    Pinned bug: two ceremonies in flight each opened the device and sent their own CTAP INIT
+    with a fresh nonce, which invalidates the other's channel. python-fido2 retried
+    "CTAP channel busy, trying again..." and then raised ConnectionFailure("Wrong channel"), so
+    the daemon answered 500 to both attempts — measured on a Google sign-in that retried while
+    the first ceremony was still waiting for a touch. The injected-CTAP path is test-only; these
+    drive the real open path with the device list and Ctap2 constructor faked.
+    """
+
+    def fake_hardware(self, ctap):
+        import fido2.ctap2
+        import fido2.hid
+        listing = mock.patch.object(fido2.hid.CtapHidDevice, "list_devices",
+                                    staticmethod(lambda: [FakeDevice()]))
+        construction = mock.patch.object(fido2.ctap2, "Ctap2", lambda dev: ctap)
+        listing.start()
+        construction.start()
+        self.addCleanup(listing.stop)
+        self.addCleanup(construction.stop)
+
+    def run_two_ceremonies(self, backend, inside):
+        """Start a ceremony, wait until it is inside the device, then start a second one.
+
+        ``inside`` is the event the fake CTAP sets, so the second ceremony is only started once
+        the first really holds the key — otherwise the test could pass by never overlapping.
+        """
+        errors = []
+
+        def ceremony():
+            try:
+                backend.authenticate_any("example.com", CLIENT_GET)
+            except Exception as exc:                      # noqa: BLE001 - reported, not raised
+                errors.append(exc)
+
+        first = threading.Thread(target=ceremony)
+        first.start()
+        self.assertTrue(inside.wait(5), "the first ceremony never reached the device")
+        second = threading.Thread(target=ceremony)
+        second.start()
+        first.join(10)
+        second.join(10)
+        self.assertFalse(first.is_alive() or second.is_alive(), "a ceremony never finished")
+        return errors
+
+    def test_two_ceremonies_never_overlap_on_the_device(self):
+        live = {"now": 0, "peak": 0}
+        inside = threading.Event()
+
+        class SlowCtap(FakeCtap):
+            def get_assertion(self, *args, **kwargs):
+                live["now"] += 1
+                live["peak"] = max(live["peak"], live["now"])
+                inside.set()
+                try:
+                    time.sleep(0.1)
+                    return super().get_assertion(*args, **kwargs)
+                finally:
+                    live["now"] -= 1
+
+        self.fake_hardware(SlowCtap())
+        errors = self.run_two_ceremonies(TokenBackend(), inside)
+        self.assertEqual(errors, [])
+        self.assertEqual(live["peak"], 1)
+
+    def test_a_second_ceremony_says_busy_instead_of_breaking_the_first(self):
+        release = threading.Event()
+        inside = threading.Event()
+
+        class StuckCtap(FakeCtap):
+            def get_assertion(self, *args, **kwargs):
+                inside.set()
+                release.wait(10)
+                return super().get_assertion(*args, **kwargs)
+
+        self.fake_hardware(StuckCtap())
+        backend = TokenBackend()
+        errors = []
+        with mock.patch.object(backend_token, "_BUSY_WAIT", 0.05):
+            def first():
+                try:
+                    backend.authenticate_any("example.com", CLIENT_GET)
+                except Exception as exc:                  # noqa: BLE001
+                    errors.append(exc)
+
+            thread = threading.Thread(target=first)
+            thread.start()
+            self.assertTrue(inside.wait(5))
+            try:
+                with self.assertRaises(TokenError) as caught:
+                    backend.authenticate_any("example.com", CLIENT_GET)
+            finally:
+                release.set()
+            thread.join(10)
+        self.assertIn("busy", str(caught.exception))
+        self.assertEqual(errors, [])
+
+
+class ChannelRecovery(unittest.TestCase):
+    """A CTAP channel taken elsewhere, or a device that renumbered: re-list and open once more.
+
+    The recovery is deliberately confined to the open. A ceremony that already ran must not be
+    repeated — make_credential writes a credential to the token, so a retry would make two.
+    """
+
+    def test_a_refused_channel_is_relisted_and_reopened(self):
+        import fido2.ctap2
+        import fido2.hid
+        from fido2.hid import ConnectionFailure
+
+        class RefusingDevice(FakeDevice):
+            def __enter__(self):
+                raise ConnectionFailure("Wrong channel")
+
+        good = FakeCtap()
+        listings = []
+        order = [RefusingDevice(), FakeDevice()]
+
+        def listing():
+            listings.append(1)
+            return [order[len(listings) - 1]]
+
+        with mock.patch.object(fido2.hid.CtapHidDevice, "list_devices", staticmethod(listing)), \
+             mock.patch.object(fido2.ctap2, "Ctap2", lambda dev: good):
+            result = TokenBackend().authenticate_any("example.com", CLIENT_GET)
+        self.assertTrue(result[1])
+        self.assertEqual(len(listings), 2)
+
+    def test_every_open_attempt_failing_names_the_key_and_asks_for_a_replug(self):
+        import fido2.ctap2
+        import fido2.hid
+        from fido2.hid import ConnectionFailure
+
+        class RefusingDevice(FakeDevice):
+            def __enter__(self):
+                raise ConnectionFailure("Wrong channel")
+
+        listings = []
+
+        def listing():
+            listings.append(1)
+            return [RefusingDevice()]
+
+        with mock.patch.object(fido2.hid.CtapHidDevice, "list_devices", staticmethod(listing)), \
+             mock.patch.object(fido2.ctap2, "Ctap2", lambda dev: FakeCtap()):
+            with self.assertRaises(TokenError) as caught:
+                TokenBackend().authenticate_any("example.com", CLIENT_GET)
+        self.assertIn("unplug", str(caught.exception))
+        self.assertEqual(len(listings), backend_token._OPEN_ATTEMPTS)
+
+    def test_the_ceremony_is_not_retried_when_the_device_goes_mid_ceremony(self):
+        import fido2.ctap2
+        import fido2.hid
+        from fido2.hid import ConnectionFailure
+
+        class DroppingCtap(FakeCtap):
+            def get_assertion(self, *args, **kwargs):
+                raise ConnectionFailure("device gone")
+
+        listings = []
+
+        def listing():
+            listings.append(1)
+            return [FakeDevice()]
+
+        with mock.patch.object(fido2.hid.CtapHidDevice, "list_devices", staticmethod(listing)), \
+             mock.patch.object(fido2.ctap2, "Ctap2", lambda dev: DroppingCtap()):
+            with self.assertRaises(ConnectionFailure):
+                TokenBackend().authenticate_any("example.com", CLIENT_GET)
+        self.assertEqual(len(listings), 1)
+
+    def test_the_lock_is_released_when_the_ceremony_raises(self):
+        import fido2.ctap2
+        import fido2.hid
+        from fido2.hid import ConnectionFailure
+
+        class DroppingCtap(FakeCtap):
+            def get_assertion(self, *args, **kwargs):
+                raise ConnectionFailure("device gone")
+
+        backend = TokenBackend()
+        with mock.patch.object(fido2.hid.CtapHidDevice, "list_devices",
+                               staticmethod(lambda: [FakeDevice()])), \
+             mock.patch.object(fido2.ctap2, "Ctap2", lambda dev: DroppingCtap()):
+            with self.assertRaises(ConnectionFailure):
+                backend.authenticate_any("example.com", CLIENT_GET)
+        self.assertTrue(backend_token._DEVICE_LOCK.acquire(timeout=0.5))
+        backend_token._DEVICE_LOCK.release()
 
 
 if __name__ == "__main__":

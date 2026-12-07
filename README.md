@@ -46,6 +46,16 @@ the broker.
       ▼
     WebAuthn ceremony: CBOR, ES256, fmt "none" attestation
 
+### One key, one channel
+
+The daemon answers each request on its own thread, and a security key has exactly one CTAP
+channel — the one its **last** INIT established. So every device interaction is serialised
+(`_DEVICE_LOCK` in `bin/backend_token.py`): a ceremony that arrives while another holds the key
+waits, and says the key is busy if it waits too long. Without that, two concurrent ceremonies
+invalidated each other's channel and both answered `500`. Opening the device is retried once
+after re-listing (a node that renumbered, a channel another process held); the ceremony inside
+it never is, because `make_credential` writes a credential to the token.
+
 ### Security model
 
 - The daemon binds **127.0.0.1 only** and every mutating route requires the token from the

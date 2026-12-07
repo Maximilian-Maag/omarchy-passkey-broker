@@ -429,5 +429,46 @@ class Has(ServerCase):
         self.assertEqual(status, 403)
 
 
+class CeremonyPage(ServerCase):
+    """The page the popup transport opens.
+
+    It is fetched by NAVIGATION, so it can carry no token and must not need one. What it must
+    not become is a way around the token: it serves a script, and the script posts to the two
+    ceremony routes, which still refuse a caller that has no token.
+    """
+
+    def fetch(self):
+        req = urllib.request.Request(self.base + "/ceremony.html")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8")
+
+    def test_answers_without_a_token(self):
+        status, headers, body = self.fetch()
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/html"))
+        self.assertIn("postMessage", body)
+
+    def test_only_the_two_ceremony_routes_are_forwarded(self):
+        # An opener hands the page a path; anything else must be ignored by the script rather
+        # than turned into a general-purpose proxy on the loopback port.
+        _, _, body = self.fetch()
+        self.assertIn("'/register', '/authenticate'", body)
+        self.assertNotIn("/delete", body)
+
+    def test_states_its_own_policy_rather_than_trusting_defaults(self):
+        # the document is opened by arbitrary sites; its policy is part of its contract
+        _, headers, _ = self.fetch()
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+
+    def test_carries_no_secret(self):
+        _, _, body = self.fetch()
+        self.assertNotIn(TOKEN, body)
+
+    def test_the_routes_it_serves_still_require_the_token(self):
+        # the page is a transport, not a bypass: the same POST without a token is a 403
+        self.assertEqual(self.call("/authenticate", {}, token=None)[0], 403)
+
+
 if __name__ == "__main__":
     unittest.main()

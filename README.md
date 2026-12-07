@@ -143,10 +143,29 @@ passkey that would hang.
 
 The bridge must not undo that. It therefore declines to install when
 `window.PublicKeyCredential` is absent, or when `navigator.credentials` has no native
-`create`/`get` — i.e. when the page has deliberately opted out — and it only advertises a
-platform authenticator (`isUserVerifyingPlatformAuthenticatorAvailable → true`) after a
-`/health` probe confirms the daemon is reachable. Claiming a platform authenticator the broker
-cannot serve is exactly what turns a working sign-in into *"Couldn't sign you in"*.
+`create`/`get` — i.e. when the page has deliberately opted out. It advertises a platform
+authenticator (`isUserVerifyingPlatformAuthenticatorAvailable → true`) whenever it installs,
+and a script is only rendered at all when a daemon was listening, because
+`bin/bridge_build.py` writes port 0 otherwise. Claiming an authenticator the broker cannot
+serve is exactly what turns a working sign-in into *"Couldn't sign you in"*.
+
+### A page whose policy refuses the loopback origin
+
+A `Content-Security-Policy` governs the requests a document makes, and sites that name their
+`connect-src` without the loopback origin (github.com, stripe.com) refuse every XHR to the
+daemon — measured on github.com: the probe throws `NetworkError` while `/health` answers from
+a shell. The policy does **not** govern a document the page *opens*, so on such a page the
+bridge installs anyway and sends each ceremony through `GET /ceremony.html`, a page the daemon
+serves itself. That page posts the payload from its own origin, hands the answer back over
+`postMessage`, and closes. The bridge opens it from the user gesture that started
+`credentials.get()`/`create()`, so the window is not treated as a popup; a browser that blocks
+it anyway is reported as such rather than left hanging.
+
+The window is a transport, not a way around the token: it accepts only `/register` and
+`/authenticate`, only from the window that opened it, and the token travels in the
+`postMessage` to that window and back out as the XHR header. A page that opens the ceremony
+window on its own has no token, so the daemon answers `403` exactly as it does for any other
+unauthenticated caller.
 
 ## Testing
 
@@ -184,15 +203,12 @@ The full harness is shared with the other Omarchy plugins (`tools/` is vendored 
   a fake CTAP device.
 - `credentials.get()` is answered from the stored credential for the relying party's id; the
   bridge does not yet implement conditional UI (`mediation: "conditional"`).
-- **A strict `Content-Security-Policy` no longer decides whether the bridge works.** The
-  bridge used to ask the daemon `GET /has?host=…` from the page's own context, and a page whose
-  `connect-src` forbids the loopback origin (measured on Google's sign-in and `search.brave.com`)
-  blocked it — indistinguishable from "nothing stored here", so the ceremony silently went back
-  to an engine that cannot complete it. `passkey-bridge-build` now **bakes the two per-host lists
-  into the script** it renders (`blocked` from the sites policy, `has` from the credential
-  store), so the decision needs no page request at all; the daemon re-renders the script after a
-  registration and the CLI after `block`/`unblock`/`delete`, keeping the baked lists current. A
-  build without them still falls back to the old probe.
+- **A strict `Content-Security-Policy` no longer decides whether the bridge works**, and no
+  longer which transport it uses. The per-host decision (`blocked`, `has`) is **baked into the
+  script** `passkey-bridge-build` renders, so it needs no page request; the direct `/health`
+  probe only chooses between the loopback XHR and the popup transport (see *A page whose policy
+  refuses the loopback origin*). The popup costs a window that opens and closes itself per
+  ceremony, and a browser that blocks it reports that instead of a hang.
 - The daemon takes the token PIN from its environment (`PASSKEY_TOKEN_PIN`); when that is
   unset and the token has a client PIN, it prompts once — through the Omarchy menu's input mode
   (see *The token's PIN*) — and caches the value. `PASSKEY_BROKER_NO_PROMPT=1` disables prompting.

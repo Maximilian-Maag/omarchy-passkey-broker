@@ -25,6 +25,62 @@ from urllib.parse import parse_qs, urlparse
 import broker_paths
 
 
+# The page the popup transport opens. GitHub (and Stripe) send a Content-Security-Policy whose
+# `connect-src` does not name the loopback origin, so no XHR from those pages can reach this
+# daemon — measured on github.com, where the request fails with NetworkError while the daemon
+# answers /health from a shell. A policy governs the requests a DOCUMENT makes, not the
+# documents a page opens, so the bridge opens THIS page instead: it is served by the daemon, its
+# requests are same-origin, and the answer goes back to the opener over postMessage.
+#
+# It is deliberately not a general proxy. Only the two ceremony routes are accepted, the opener
+# must be the window that loaded this page for anything to happen at all, and the broker token —
+# which the bridge holds and this page never stores — is what makes the daemon act. A page that
+# opens this window on its own has no token, so the daemon refuses the request with 403.
+CEREMONY_PAGE = """<!doctype html>
+<meta charset="utf-8">
+<title>Omarchy passkey broker</title>
+<style>body{font:13px system-ui,sans-serif;margin:1rem;color:#222}</style>
+<p id="state">Completing the sign-in\u2026</p>
+<script>
+(function () {
+  'use strict';
+  var ROUTES = ['/register', '/authenticate'];
+  var state = document.getElementById('state');
+  function tell(message) {
+    try { if (window.opener) { window.opener.postMessage(message, '*'); } } catch (e) {}
+  }
+  function done() { setTimeout(function () { try { window.close(); } catch (e) {} }, 50); }
+  window.addEventListener('message', function (event) {
+    var d = event.data || {};
+    if (event.source !== window.opener) { return; }
+    if (d.t !== 'request' || ROUTES.indexOf(d.path) < 0) { return; }
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', d.path, true);
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.setRequestHeader('X-Broker-Token', String(d.token || ''));
+    xhr.timeout = Number(d.timeout) || 15000;
+    function answer(data) {
+      tell({t: 'response', reqId: d.reqId, data: data});
+      state.textContent = 'Done.';
+      done();
+    }
+    xhr.onload = function () {
+      var data;
+      try { data = JSON.parse(xhr.responseText); }
+      catch (e) { data = {ok: false, error: 'bad_response'}; }
+      answer(data);
+    };
+    xhr.onerror = function () { answer({ok: false, error: 'unreachable'}); };
+    xhr.ontimeout = function () { answer({ok: false, error: 'timeout'}); };
+    state.textContent = 'Waiting for the security key\u2026';
+    xhr.send(JSON.stringify(d.payload || {}));
+  });
+  tell({t: 'ready'});
+})();
+</script>
+"""
+
+
 def build_stamp(directory=None):
     """A short id for the running code, stamped into server.json.
 
@@ -97,7 +153,9 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             pass
         target = (parsed.path if parsed else "-") + (f" host={host}" if host else "")
-        print(f"passkey-broker: {self.command} {target} -> {code}",
+        outcome = getattr(self, "_outcome", "")
+        print(f"passkey-broker: {self.command} {target} -> {code}"
+              + (f" {outcome}" if outcome else ""),
               file=sys.stderr, flush=True)
 
     # ── plumbing ──────────────────────────────────────────────────────────────
@@ -163,6 +221,9 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/has"):
             self._handle_has()
             return
+        if self.path.startswith("/ceremony.html"):
+            self._send_ceremony_page()
+            return
         self._send(404, {"ok": False, "error": "not_found"})
 
     def _handle_has(self):
@@ -195,7 +256,29 @@ class _Handler(BaseHTTPRequestHandler):
         policy = self.server.broker.site_policy(host)
         self._send(200, {"ok": True, "has": policy["has"], "install": policy["install"]})
 
+    def _send_ceremony_page(self):
+        """Serve the transport page the popup bridge opens. Unauthenticated BY DESIGN.
+
+        It carries no secret and makes no decision: its only job is to POST a payload the
+        opener handed it, from this origin, where the opener's Content-Security-Policy has no
+        say. Authentication is unchanged — the daemon still requires the token, which this page
+        receives in the same postMessage as the payload and forwards as a header.
+        """
+        body = CEREMONY_PAGE.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        # The page needs nothing but its own inline script. Stated rather than left to the
+        # browser's defaults, because this document is opened by arbitrary sites.
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
+        self._outcome = ""
         if not self._token_ok():
             self._send(403, {"ok": False, "error": "forbidden"})
             return
@@ -212,7 +295,25 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:                        # a backend fault must not kill the daemon
             self._send(500, {"ok": False, "error": "internal", "detail": str(exc)})
             return
+        self._outcome = self._outcome_of(result)
         self._send(200, result)
+
+    @staticmethod
+    def _outcome_of(result):
+        """The one field worth logging: did the ceremony finish, and if not, why.
+
+        `POST /authenticate -> 200` cannot separate "signed" from "refused" - both are 200 with
+        an `ok` flag - and that difference is exactly the question a failed sign-in asks. Detail
+        is trimmed so a long CTAP message cannot flood the journal.
+        """
+        if not isinstance(result, dict):
+            return ""
+        if result.get("ok"):
+            return "ok" + ("/%s" % result["backend"] if result.get("backend") else "") + \
+                   ("/uv" if result.get("user_verified") else "")
+        error = str(result.get("error") or "?")
+        detail = str(result.get("detail") or "")[:70]
+        return "fail:%s%s" % (error, (" — " + detail) if detail else "")
 
 
 class BrokerServer:

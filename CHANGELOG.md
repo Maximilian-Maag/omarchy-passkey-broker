@@ -11,6 +11,16 @@
   with mode 0600 like every other token-bearing file here, instead of the caller's umask (#26).
 
 ### Added
+- **A page whose Content-Security-Policy refuses the loopback origin can complete a ceremony.**
+  github.com and stripe.com send `connect-src` without the broker's origin, so every XHR from
+  those pages fails with `NetworkError` while the daemon is running — measured on github.com.
+  Such a page used to get an explainer that refused the ceremony. It now installs and routes each
+  request through `/ceremony.html`, a page the daemon serves: the request is made from the
+  daemon's own origin and the answer returns over `postMessage`. The window accepts only the two
+  ceremony routes, only from the page that opened it, and the broker token travels in the
+  `postMessage` rather than a URL, so the daemon still answers `403` to a page that opens it
+  without one. The attempt adds a window that opens and closes itself; where a browser blocks it,
+  the failure names that instead of hanging.
 - **The daemon logs one line per request, so "the button did nothing" can be told apart from "the
   page never asked".** Every route answers with a code but said nothing about it, and the refusal
   case (`403`) and the silent case (no request at all) looked identical in the journal — which is

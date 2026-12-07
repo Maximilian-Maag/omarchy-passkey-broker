@@ -22,6 +22,10 @@
     'use strict';
 
     var CONFIG = {"port": 0, "token": "", "build": ""};
+    // 'direct' when the page can reach the loopback origin, 'popup' when its policy refuses
+    // that and the request has to be made from a document the daemon serves. Decided in
+    // install(); exposed on the api so a failure can be told from the outside.
+    var TRANSPORT = 'direct';
 
     // ── base64url (WebAuthn's transport encoding: no padding) ────────────────
 
@@ -64,6 +68,9 @@
     // block.
 
     function brokerRequest(path, payload) {
+        // A page whose policy refuses the loopback origin (decided at install) goes straight to
+        // the transport that works, instead of spending a refused request first.
+        if (TRANSPORT === 'popup') { return brokerRequestViaPopup(path, payload); }
         return new Promise(function (resolve, reject) {
             if (!CONFIG.port) { reject(new Error('passkey-broker not running')); return; }
             var xhr = new XMLHttpRequest();
@@ -82,8 +89,96 @@
                 catch (e) { reject(new Error('broker: bad response')); return; }
                 resolve(data);
             };
-            xhr.onerror = function () { reject(new Error('broker unreachable')); };
+            // A CSP that forbids the loopback origin fails exactly like a daemon that is not
+            // there — NetworkError with no detail — so the answer is to try the transport the
+            // policy cannot block. Doing it on every failure keeps one code path whether the
+            // decision came from the install-time probe or from a request that was refused
+            // later (a policy that arrives with the document, a redirect to a stricter one).
+            xhr.onerror = function () {
+                brokerRequestViaPopup(path, payload).then(resolve, reject);
+            };
             xhr.send(JSON.stringify(payload));
+        });
+    }
+
+    // ── the popup transport ──────────────────────────────────────────────────
+    //
+    // GitHub, Stripe and others send `connect-src` without the loopback origin, so not one
+    // byte of a page XHR can reach the broker — measured on github.com: the sync probe throws
+    // NetworkError while the daemon is running. What the policy does not govern is a document
+    // the page OPENS: navigating to 127.0.0.1 is allowed, and the daemon serves that document,
+    // so the request is made from the daemon's own origin and handed back over postMessage.
+    //
+    // The broker token never rides in a URL. It goes to the popup over postMessage and from
+    // there into the XHR header, on the popup's origin. A page that opens this window on its
+    // own has no token to put in the request, so the daemon answers 403: the popup is a
+    // transport, not a way around the token.
+
+    function randomId() {
+        var bytes = new Uint8Array(16), out = '', i;
+        if (window.crypto && window.crypto.getRandomValues) {
+            window.crypto.getRandomValues(bytes);
+        } else {
+            for (i = 0; i < bytes.length; i++) { bytes[i] = Math.floor(Math.random() * 256); }
+        }
+        for (i = 0; i < bytes.length; i++) { out += ('0' + bytes[i].toString(16)).slice(-2); }
+        return out;
+    }
+
+    function ceremonyUrl() {
+        return 'http://127.0.0.1:' + CONFIG.port + '/ceremony.html';
+    }
+
+    function brokerRequestViaPopup(path, payload) {
+        return new Promise(function (resolve, reject) {
+            var reqId = randomId(), win = null;
+            try {
+                win = window.open(ceremonyUrl(), 'passkey-broker-' + reqId,
+                                  'width=420,height=180,menubar=no,toolbar=no,location=no,status=no');
+            } catch (e) { win = null; }
+            if (!win) {
+                reject(new Error('passkey-broker: the browser blocked the sign-in window'));
+                return;
+            }
+            var settled = false, ready = false;
+            var timer = null, readyTimer = null;
+            function finish(fn, value) {
+                if (settled) { return; }
+                settled = true;
+                window.clearTimeout(timer);
+                window.clearTimeout(readyTimer);
+                window.removeEventListener('message', onMessage);
+                try { win.close(); } catch (e) { /* the window may already be gone */ }
+                fn(value);
+            }
+            // The ceremony window is a static page: if it has not said hello in a few seconds,
+            // nothing is listening on that port, and waiting out the ceremony timeout would
+            // leave a browser error page on screen for twenty seconds.
+            readyTimer = window.setTimeout(function () {
+                finish(reject, new Error('passkey-broker: not running (no answer from ' +
+                                         ceremonyUrl() + ')'));
+            }, 3000);
+            timer = window.setTimeout(function () {
+                finish(reject, new Error(ready
+                    ? 'passkey-broker: the ceremony window never answered'
+                    : 'passkey-broker: not running'));
+            }, (CONFIG.timeout || 15000) + 8000);
+            function onMessage(event) {
+                if (event.source !== win) { return; }   // a neighbouring frame must not answer
+                var data = event.data || {};
+                if (data.t === 'ready' && !ready) {
+                    ready = true;
+                    window.clearTimeout(readyTimer);
+                    win.postMessage({ t: 'request', reqId: reqId, path: path, payload: payload,
+                                      token: CONFIG.token || '',
+                                      timeout: CONFIG.timeout || 15000 }, '*');
+                    return;
+                }
+                if (data.t === 'response' && data.reqId === reqId) {
+                    finish(resolve, data.data || { ok: false, error: 'bad_response' });
+                }
+            }
+            window.addEventListener('message', onMessage);
         });
     }
 
@@ -92,35 +187,83 @@
     // The page expects real ArrayBuffers, not base64url strings, so every binary field is
     // converted back. A field left as a string makes the relying party's verification fail.
 
-    function toPublicKeyCredential(cred) {
+    function attachmentOf(backend) {
+        // A token is a roaming authenticator; only the software backend is built into the
+        // machine. Reporting 'platform' for a security key is a claim a relying party can check
+        // against what it asked for, so it must follow the backend that actually signed.
+        return backend === 'token' ? 'cross-platform' : 'platform';
+    }
+
+    function transportsOf(response, backend) {
+        if (response.transports && response.transports.length) { return response.transports; }
+        return backend === 'token' ? ['usb', 'nfc'] : ['internal'];
+    }
+
+    function toPublicKeyCredential(cred, backend) {
+        var r = cred.response, transports = transportsOf(r, backend);
         return {
             id: cred.id,
             rawId: bufFromB64u(cred.rawId),
             type: cred.type || 'public-key',
-            authenticatorAttachment: 'platform',
+            authenticatorAttachment: attachmentOf(backend),
             response: {
-                clientDataJSON: bufFromB64u(cred.response.clientDataJSON),
-                attestationObject: bufFromB64u(cred.response.attestationObject),
-                getTransports: function () { return cred.response.transports || ['internal']; }
+                clientDataJSON: bufFromB64u(r.clientDataJSON),
+                attestationObject: bufFromB64u(r.attestationObject),
+                getTransports: function () { return transports.slice(); },
+                getPublicKey: function () { return null; },
+                getPublicKeyAlgorithm: function () { return -7; },
+                getAuthenticatorData: function () { return bufFromB64u(r.authenticatorData); }
             },
-            getClientExtensionResults: function () { return {}; }
+            getClientExtensionResults: function () { return {}; },
+            // Real credentials carry toJSON(); a relying party that serialises a credential
+            // before posting it calls this, and without it the call throws before a valid
+            // assertion ever leaves the page (Discord's sign-in fails exactly this way).
+            toJSON: function () {
+                var out = {
+                    id: cred.id,
+                    rawId: cred.rawId,
+                    type: cred.type || 'public-key',
+                    authenticatorAttachment: attachmentOf(backend),
+                    clientExtensionResults: {},
+                    response: {clientDataJSON: r.clientDataJSON,
+                               attestationObject: r.attestationObject,
+                               transports: transports.slice()}
+                };
+                if (r.authenticatorData) { out.response.authenticatorData = r.authenticatorData; }
+                return out;
+            }
         };
     }
 
-    function toAssertionCredential(cred) {
-        var r = cred.response;
+    function toAssertionCredential(cred, backend) {
+        var r = cred.response, transports = transportsOf(r, backend);
         return {
             id: cred.id,
             rawId: bufFromB64u(cred.rawId),
             type: cred.type || 'public-key',
-            authenticatorAttachment: 'platform',
+            authenticatorAttachment: attachmentOf(backend),
             response: {
                 clientDataJSON: bufFromB64u(r.clientDataJSON),
                 authenticatorData: bufFromB64u(r.authenticatorData),
                 signature: bufFromB64u(r.signature),
-                userHandle: r.userHandle ? bufFromB64u(r.userHandle) : null
+                userHandle: r.userHandle ? bufFromB64u(r.userHandle) : null,
+                getTransports: function () { return transports.slice(); }
             },
-            getClientExtensionResults: function () { return {}; }
+            getClientExtensionResults: function () { return {}; },
+            toJSON: function () {
+                return {
+                    id: cred.id,
+                    rawId: cred.rawId,
+                    type: cred.type || 'public-key',
+                    authenticatorAttachment: attachmentOf(backend),
+                    clientExtensionResults: {},
+                    response: {clientDataJSON: r.clientDataJSON,
+                               authenticatorData: r.authenticatorData,
+                               signature: r.signature,
+                               userHandle: r.userHandle || null,
+                               transports: transports.slice()}
+                };
+            }
         };
     }
 
@@ -157,7 +300,7 @@
             });
         }).then(function (res) {
             if (!res.ok) { throw new DOMException('passkey-broker: ' + res.error, 'NotAllowedError'); }
-            return toPublicKeyCredential(res.credential);
+            return toPublicKeyCredential(res.credential, res.backend);
         });
     }
 
@@ -182,7 +325,7 @@
                 throw new DOMException('passkey-broker: ' + res.error +
                                        (res.detail ? ' — ' + res.detail : ''), 'NotAllowedError');
             }
-            return toAssertionCredential(res.credential);
+            return toAssertionCredential(res.credential, res.backend);
         });
     }
 
@@ -311,20 +454,6 @@
         } catch (e) { return null; }
     }
 
-    function installExplainer(reason) {
-        // A ceremony that cannot complete is turned into an immediate refusal that names the
-        // reason. `swapMethod` keeps the replacement looking native, so this stays invisible to
-        // a page that inspects the API — the difference is only that the promise settles.
-        var creds = window.navigator.credentials;
-        var proto = Object.getPrototypeOf(creds);
-        var refuse = function () {
-            return Promise.reject(new DOMException('passkey-broker: ' + reason, 'NotAllowedError'));
-        };
-        var okCreate = swapMethod(proto, 'create', refuse);
-        var okGet = swapMethod(proto, 'get', refuse);
-        return okCreate || okGet;
-    }
-
     function install(cfg) {
         if (cfg) { CONFIG = cfg; }
         if (!CONFIG.port || !window.navigator) { return false; }
@@ -333,15 +462,13 @@
         // Leave the page EXACTLY as found where the daemon says the bridge may not operate.
         var flags = siteFlags();
         if (!flags || !flags.install) { return false; }
-        // ...and where this page cannot reach the daemon at all (a Content-Security-Policy that
-        // forbids the loopback origin). Nothing about a ceremony can work there, and leaving the
-        // page native does not make it work either: qutebrowser 3.7 has no WebAuthn of its own
-        // (measured: a native create() never settled, 168 s), so the page waits in silence until
-        // its own timeout. A refusal that says why is the lesser evil, and it is the only
-        // outcome the page can be told about.
-        if (!daemonReachable()) {
-            return installExplainer('this site blocks the local passkey broker');
-        }
+        // Whether the page can reach the daemon DIRECTLY is settled once, here: the sync probe
+        // is the cheapest honest test of it. Where the probe is refused (a `connect-src` that
+        // does not name the loopback origin — github.com, stripe.com) the bridge still installs
+        // and every request goes through the popup transport instead, which the policy does not
+        // govern. Leaving such a page native is not an option: qutebrowser 3.7 has no WebAuthn
+        // of its own, so a native ceremony never settles and the page waits in silence.
+        TRANSPORT = daemonReachable() ? 'direct' : 'popup';
         installPublicKeyCredentialStatics();
         // Patch CredentialsContainer.prototype, NOT the navigator instance: an own property on
         // navigator.credentials is the tell that gets a sign-in refused. Combined with the Proxy
@@ -368,6 +495,10 @@
         create: create,
         get: get,
         install: install,
+        transport: function () { return TRANSPORT; },
+        brokerRequest: brokerRequest,
+        brokerRequestViaPopup: brokerRequestViaPopup,
+        ceremonyUrl: ceremonyUrl,
         probeHealthy: probeHealthy,
         daemonReachable: daemonReachable,
         hostMatches: hostMatches,

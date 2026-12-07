@@ -11,6 +11,12 @@
   except `host`, and the token only ever travels in a header, so no secret can reach the log.
 
 ### Fixed
+- **The token PIN is entered into a masked field.** The menu's input mode draws what is typed, and
+  it is the only prompt a bare session has, so the PIN sat readable on screen for as long as it
+  took to type. The prompt now passes `--password`, which the shell gained in
+  `omacom/omarchy#22262`; an `omarchy-menu-input` from before that flag skips unknown arguments,
+  so this is harmless where the shell has not been updated yet and starts masking as soon as it
+  has. The askpass fallback is untouched — it masks its own field.
 - **Two ceremonies at once no longer break each other's CTAP channel.** The daemon answers every
   request on its own thread and each one opened the security key independently — but a FIDO2 token
   keeps the channel of its *last* INIT, so the second open invalidated the first ceremony's

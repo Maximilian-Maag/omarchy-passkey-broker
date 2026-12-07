@@ -701,6 +701,22 @@ class PromptChoice(unittest.TestCase):
         backend_token._ask_password()
         self.assertEqual(calls[1][0][1], backend_token.PIN_PROMPT)
 
+    def test_the_menu_is_asked_to_mask_what_is_typed(self):
+        # The menu draws its field in clear unless told otherwise, and a PIN on screen is a PIN
+        # someone else can read; `--password` is the flag that masks it.
+        calls = self.patch({"omarchy-menu-input", "omarchy-shell"},
+                           {"omarchy-shell": (0, "ok\n"), "omarchy-menu-input": (0, "1\n")})
+        backend_token._ask_password()
+        self.assertEqual(calls[1][0],
+                         [backend_token.MENU_INPUT, backend_token.PIN_PROMPT,
+                          backend_token.MASK_FLAG])
+
+    def test_the_askpass_fallback_is_not_given_the_menu_flag(self):
+        # askpass takes no such argument; it is a different program with its own masking.
+        calls = self.patch({"systemd-ask-password"}, {"systemd-ask-password": (0, "1\n")})
+        backend_token._ask_password()
+        self.assertNotIn(backend_token.MASK_FLAG, calls[0][0])
+
     def test_a_dead_shell_falls_back_to_askpass(self):
         calls = self.patch({"omarchy-menu-input", "omarchy-shell", "systemd-ask-password"},
                            {"omarchy-shell": (1, ""), "systemd-ask-password": (0, "654321\n")})

@@ -39,6 +39,10 @@ ASKPASS = "systemd-ask-password"
 MENU_INPUT = "omarchy-menu-input"
 SHELL_CLI = "omarchy-shell"
 PIN_PROMPT = "Passkey token PIN"
+# Ask the menu to mask the field (omarchy PR "Mask the menu's input prompt when the caller asks
+# for a secret"). An older omarchy-menu-input skips unknown arguments, so passing it is harmless
+# there and masking begins as soon as the shell carries it.
+MASK_FLAG = "--password"
 ASKPASS_TIMEOUT = 120
 
 # One key per machine, one CTAP channel per key, and the token keeps only the channel of its
@@ -89,12 +93,14 @@ def _prompt_argv():
     while the shell runs, so it comes first — and only when the shell answers, because an
     input menu that cannot be summoned must not become the reason no PIN is ever asked for.
 
-    Its field is not masked (the theme's row shows what is typed). That is the price of having
-    a prompt at all on this desktop, and it is still better than a prompt that times out.
+    The menu draws what is typed unless it is told to mask it, and a PIN on screen is a PIN
+    someone else can read. ``--password`` asks for the masked field; an ``omarchy-menu-input``
+    from before that flag ignores unknown arguments, so this is safe either way and starts
+    masking as soon as the shell carries it.
     """
     import shutil
     if shutil.which(MENU_INPUT) and _shell_alive():
-        return [MENU_INPUT, PIN_PROMPT]
+        return [MENU_INPUT, PIN_PROMPT, MASK_FLAG]
     if shutil.which(ASKPASS):
         return [ASKPASS, "--timeout=%d" % ASKPASS_TIMEOUT, PIN_PROMPT + ":"]
     return None

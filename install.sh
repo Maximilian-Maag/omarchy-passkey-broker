@@ -176,6 +176,15 @@ systemctl --user restart passkey-broker.service
 echo "  Service enabled + restarted: passkey-broker.service"
 
 # ── 5. Build the browser bridge with the live port/token ──────────────────────
+# The render reads the port the daemon is LISTENING on, so the daemon has to be up first.
+# Restarting a unit returns before the process has bound its port, and a render in that window
+# found no daemon and wrote a bridge with port 0 — i.e. a DISABLED bridge, which looked exactly
+# like a successful install until every passkey silently did nothing. Wait for the answer, not
+# for the restart.
+for _ in $(seq 1 50); do
+  "$BIN/passkey-broker" status 2>/dev/null | grep -q 'running on port' && break
+  sleep 0.2
+done
 "$BIN/passkey-bridge-build"
 
 # ── Done ──────────────────────────────────────────────────────────────────────

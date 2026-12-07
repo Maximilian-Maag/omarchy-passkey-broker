@@ -28,7 +28,6 @@
   to stderr (the journal): method, route, host, status. Nothing else: the query string is dropped
   except `host`, and the token only ever travels in a header, so no secret can reach the log.
 
-### Fixed
 - **`tools/run_tests.sh` runs every python stage under an interpreter that has the runtime
   dependencies.** The script hard-coded `python3`, but `cryptography` and `fido2` are installed into
   the plugin venv (`~/.local/share/omarchy-passkey-broker/venv`) — so on the machine the plugin is
@@ -37,6 +36,13 @@
   now resolves `$PYTHON`, then the installed venv, then the PATH's `python3`, and names the choice in
   its output; `tests/shell/test_run_tests_interpreter.sh` fails against the old script with a PATH
   stub that refuses to run.
+- **Reinstalling no longer leaves a disabled bridge.** `install.sh` restarts the daemon and then
+  renders the userscript with the port it is *listening* on — but a restart returns before the
+  process has bound its port, so the render found no daemon and wrote port 0, which the bridge
+  reads as "no broker" and switches itself off. Every passkey then did nothing, on a machine whose
+  install had just reported success; the give-away was `passkey-bridge-build: bridge disabled (no
+  daemon running)` in the installer's own output. The installer now waits for the daemon to
+  answer, up to ten seconds, before rendering.
 - **The token PIN is entered into a masked field.** The menu's input mode draws what is typed, and
   it is the only prompt a bare session has, so the PIN sat readable on screen for as long as it
   took to type. The prompt now passes `--password`, which the shell gained in

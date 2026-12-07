@@ -21,6 +21,7 @@ Two device facts shape the code:
 import contextlib
 import hashlib
 import os
+import threading
 
 import webauthn_core as w
 
@@ -39,6 +40,26 @@ MENU_INPUT = "omarchy-menu-input"
 SHELL_CLI = "omarchy-shell"
 PIN_PROMPT = "Passkey token PIN"
 ASKPASS_TIMEOUT = 120
+
+# One key per machine, one CTAP channel per key, and the token keeps only the channel of its
+# LAST INIT: a second thread opening the device invalidates the channel of the ceremony already
+# running. The daemon answers each request on its own thread (ThreadingHTTPServer), so two
+# ceremonies started at once — a page that retries while the first is still waiting for a touch,
+# or a script that fires create() and get() — used to fail each other with
+# ConnectionFailure("Wrong channel"), which reached the page as a bare 500 with no error text.
+# Every device interaction is therefore serialised behind this lock.
+_DEVICE_LOCK = threading.Lock()
+# How long a second ceremony waits for the key before saying so. It has to outlast an ordinary
+# ceremony — a touch and a PIN prompt — but not be unbounded: a ceremony whose user walked away
+# would otherwise park every later attempt in a thread that never answers the page, and the page
+# waits out its own timeout with nothing to show.
+_BUSY_WAIT = ASKPASS_TIMEOUT
+# Opening the device is the one step worth repeating: another process (fido2-token, a browser
+# driving the key natively) can hold the channel for a moment, and the device node can renumber
+# under the daemon between the list and the open. The ceremony itself is never retried —
+# make_credential has a side effect on the token, so a second attempt would create a second
+# credential.
+_OPEN_ATTEMPTS = 2
 
 
 def _ask(argv, timeout):
@@ -174,24 +195,57 @@ class TokenBackend:
             self._pin = pin
         return self._pin
 
+    def _open(self):
+        """(open device stack, Ctap2) — the key is held open with its CTAP channel established.
+
+        The retry covers the OPEN only (see ``_OPEN_ATTEMPTS``), never the ceremony that runs
+        inside it, so a device that refused the channel is re-listed and opened again while a
+        half-done ``make_credential`` is never repeated.
+        """
+        from fido2.ctap2 import Ctap2
+        from fido2.hid import ConnectionFailure, CtapHidDevice
+        last = None
+        for _attempt in range(_OPEN_ATTEMPTS):
+            devices = list(CtapHidDevice.list_devices())
+            if not devices:
+                raise TokenError("no FIDO2 security key attached")
+            stack = contextlib.ExitStack()
+            try:
+                device = stack.enter_context(devices[0])
+                return stack, Ctap2(device)
+            except ConnectionFailure as exc:
+                stack.close()
+                last = exc
+        raise TokenError(
+            "the security key keeps refusing the CTAP channel (%s) — unplug it and plug it "
+            "back in, then retry" % (last,))
+
     @contextlib.contextmanager
     def _ctap(self):
-        """Yield a Ctap2 object. An injected object (tests) is yielded as-is; otherwise the
-        real HID device is opened for the duration of the operation, so the token is released
-        as soon as the ceremony ends rather than held open by the daemon."""
+        """Yield a Ctap2 object, holding the device for the duration of the operation.
+
+        An injected object (tests) is yielded as-is; otherwise the real HID device is opened
+        for the ceremony and released as soon as it ends rather than held open by the daemon.
+        Every open is serialised, and a ceremony that arrives while another holds the key
+        waits — see ``_DEVICE_LOCK`` — because the token breaks the running ceremony otherwise.
+        """
         if self._injected is not None:
             yield self._injected
             return
         try:
-            from fido2.ctap2 import Ctap2
-            from fido2.hid import CtapHidDevice
+            import fido2.hid  # noqa: F401  — the import this error message names
         except ImportError as exc:                       # pragma: no cover - import guard
             raise TokenError("python-fido2 is not installed: %s" % (exc,))
-        devices = list(CtapHidDevice.list_devices())
-        if not devices:
-            raise TokenError("no FIDO2 security key attached")
-        with devices[0] as dev:
-            yield Ctap2(dev)
+        if not _DEVICE_LOCK.acquire(timeout=_BUSY_WAIT):
+            raise TokenError(
+                "the security key is busy with another ceremony — wait for its touch (or "
+                "answer its prompt) and retry")
+        try:
+            stack, ctap = self._open()
+            with stack:
+                yield ctap
+        finally:
+            _DEVICE_LOCK.release()
 
     @staticmethod
     def _uv_params(ctap, pin):

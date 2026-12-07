@@ -11,6 +11,17 @@
   except `host`, and the token only ever travels in a header, so no secret can reach the log.
 
 ### Fixed
+- **Two ceremonies at once no longer break each other's CTAP channel.** The daemon answers every
+  request on its own thread and each one opened the security key independently — but a FIDO2 token
+  keeps the channel of its *last* INIT, so the second open invalidated the first ceremony's
+  channel. python-fido2 logged `CTAP channel busy, trying again...`, gave up with
+  `ConnectionFailure("Wrong channel")`, and the handler answered `500`: a page that retried while
+  the first ceremony was still waiting for a touch lost both attempts and showed only its generic
+  error, with a healthy key and no credential missing. Device access is now serialised — a second
+  ceremony waits for the first and says the key is busy if it waits too long, instead of parking a
+  request in a thread for ever. Opening the device retries once after re-listing, for a node that
+  renumbered or a channel another process held for a moment; the ceremony itself is never
+  repeated, because `make_credential` writes a credential to the token.
 - **The daemon keeps its port across restarts, so a live browser keeps working.** The port is baked
   into the browser userscript, and binding a fresh one on every start quietly killed every passkey
   ceremony in a running browser — measured here: two restarts moved it 39039 → 44907 and only

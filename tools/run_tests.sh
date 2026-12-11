@@ -11,6 +11,25 @@ cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
 
 ONLY="${ONLY:-}"
 want() { [ -n "$ONLY" ] || return 0; case ",$ONLY," in *",$1,"*) return 0 ;; esac; return 1; }
+
+# Every python stage runs under an interpreter that can import the daemon's runtime
+# dependencies. They live in the plugin venv (tools/venv_path.sh explains why), not in the
+# system interpreter, and the regression tests import `cryptography` at module level — so a
+# hard-coded `python3` makes this script die at import on exactly the machine the plugin is
+# installed on, while CI stays green because its workflow pip-installs both modules.
+#
+# Order: $PYTHON (an explicit override, as in tests/e2e/test_bridge_broker.sh), the installed
+# venv, then the PATH's python3. The last candidate is kept as a fallback so a bare checkout
+# (or a CI image before its pip step) fails with the real import error instead of skipping.
+. tools/venv_path.sh
+can_serve() { [[ -n ${1:-} ]] && [ -x "$1" ] && "$1" -c 'import cryptography, fido2' >/dev/null 2>&1; }
+PY=""
+for candidate in "${PYTHON:-}" "$(broker_venv_dir)/bin/python" "$(command -v python3 || true)"; do
+  if can_serve "$candidate"; then PY="$candidate"; break; fi
+done
+PY="${PY:-$(command -v python3 || echo python3)}"
+printf 'python: %s\n' "$PY"
+
 fail=0
 run() {                        # run <label> <command...>
   local label="$1"; shift
@@ -24,20 +43,20 @@ run() {                        # run <label> <command...>
 }
 
 if want policy; then
-  run "policy as code" python3 tools/policy_check.py
+  run "policy as code" "$PY" tools/policy_check.py
 fi
 
 if want unit; then
-  run "unit tests (python)" python3 -m unittest discover -s tests -p 'test_unit_*.py' -q
+  run "unit tests (python)" "$PY" -m unittest discover -s tests -p 'test_unit_*.py' -q
 fi
 
 if want regression; then
-  run "regression tests (python)" python3 -m unittest discover -s tests -p 'test_regression_*.py' -q
+  run "regression tests (python)" "$PY" -m unittest discover -s tests -p 'test_regression_*.py' -q
 fi
 
 if want integration; then
   if ls tests/test_integration_*.py >/dev/null 2>&1; then
-    run "integration tests (python)" python3 -m unittest discover -s tests -p 'test_integration_*.py' -q
+    run "integration tests (python)" "$PY" -m unittest discover -s tests -p 'test_integration_*.py' -q
   else
     printf '\n=== integration tests ===\nnot applicable to this plugin (no integration surface)\n'
   fi
@@ -74,7 +93,7 @@ if want shell; then
 fi
 
 if want mutation && [ -z "${SKIP_MUTATION:-}" ]; then
-  run "mutation tests" python3 tools/mutator.py
+  run "mutation tests" "$PY" tools/mutator.py
 fi
 
 printf '\n'

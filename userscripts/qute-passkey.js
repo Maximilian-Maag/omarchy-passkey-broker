@@ -496,8 +496,9 @@
         get: get,
         install: install,
         transport: function () { return TRANSPORT; },
-        brokerRequest: brokerRequest,
-        brokerRequestViaPopup: brokerRequestViaPopup,
+        // brokerRequest/brokerRequestViaPopup are deliberately NOT here: they attach the
+        // broker token to whatever path they are handed, and this object is published to the
+        // page (issue #26). The ceremony code above calls them from this closure.
         ceremonyUrl: ceremonyUrl,
         probeHealthy: probeHealthy,
         daemonReachable: daemonReachable,
@@ -514,6 +515,8 @@
         // Node only (the test harness): the rendered config is inspectable there, and there is
         // no page to expose it to. A browser has no `module`.
         api.CONFIG = CONFIG;
+        api.brokerRequest = brokerRequest;
+        api.brokerRequestViaPopup = brokerRequestViaPopup;
         module.exports = api;
     }
 })();

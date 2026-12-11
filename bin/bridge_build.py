@@ -131,9 +131,17 @@ def install(text, targets=None):
         dest = target_dir / "qute-passkey.js"
         # Write atomically: qutebrowser may reload scripts at any moment, and a half-written
         # userscript is a syntax error that disables the bridge with no obvious cause.
+        # 0600 at creation, like every other file in this plugin that carries the token:
+        # a 0644 greasemonkey script is readable by anything that can read $HOME, and it is
+        # also the file a backup or a sync tool will copy around.
         tmp = dest.with_suffix(".js.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(dest)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
         written.append(str(dest))
     return written
 

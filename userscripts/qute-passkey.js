@@ -355,8 +355,10 @@
         return okCreate && okGet;
     }
 
+    // NOT CONFIG: this object is published on window, in the page's own world (@grant none),
+    // and CONFIG carries the daemon token. Any site could read it and then list or delete the
+    // user's passkeys over the loopback port. The config stays in this closure.
     var api = {
-        CONFIG: CONFIG,
         b64uFromBuf: b64uFromBuf,
         bufFromB64u: bufFromB64u,
         clientDataJSON: clientDataJSON,
@@ -377,5 +379,10 @@
         window.__passkeyBridge = api;
         if (CONFIG.port) { install(CONFIG); }
     }
-    if (typeof module !== 'undefined' && module.exports) { module.exports = api; }
+    if (typeof module !== 'undefined' && module.exports) {
+        // Node only (the test harness): the rendered config is inspectable there, and there is
+        // no page to expose it to. A browser has no `module`.
+        api.CONFIG = CONFIG;
+        module.exports = api;
+    }
 })();

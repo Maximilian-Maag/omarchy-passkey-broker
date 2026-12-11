@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+- **The daemon token is no longer on `window.__passkeyBridge`, and the rendered bridge is 0600.**
+  The userscript runs in the page's own world (`@grant none`), and the object it published carried
+  `CONFIG` — port *and* token — so any site could read the token and then list or delete the user's
+  passkeys over the loopback port. `CONFIG` now stays in the closure (exposed only under CommonJS,
+  where the tests run and there is no page), and `bridge_build.install` creates the rendered script
+  with mode 0600 like every other token-bearing file here, instead of the caller's umask (#26).
+
 ### Added
 - **The daemon logs one line per request, so "the button did nothing" can be told apart from "the
   page never asked".** Every route answers with a code but said nothing about it, and the refusal

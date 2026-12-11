@@ -166,6 +166,13 @@ class Install(unittest.TestCase):
         bridge_build.install("x", targets=[d])
         self.assertEqual([p.name for p in d.glob("*.tmp")], [])
 
+    def test_written_file_is_private(self):
+        # The script carries the daemon token; 0644 made it readable by anything that can
+        # read $HOME and copyable by a backup tool (issue #26).
+        d = pathlib.Path(tempfile.mkdtemp())
+        bridge_build.install("// tok\n", targets=[d])
+        self.assertEqual((d / "qute-passkey.js").stat().st_mode & 0o777, 0o600)
+
     def test_multiple_targets(self):
         a, b = pathlib.Path(tempfile.mkdtemp()), pathlib.Path(tempfile.mkdtemp())
         written = bridge_build.install("y", targets=[a, b])

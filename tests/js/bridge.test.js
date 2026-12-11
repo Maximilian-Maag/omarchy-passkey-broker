@@ -309,8 +309,21 @@ test('a credential without a type falls back to public-key', () => {
 
 test('the shipped default config has port 0 and disables the bridge', () => {
     const { bridge } = loadBridge(null, () => ({}));    // source exactly as shipped
-    assert.strictEqual(bridge.CONFIG.port, 0);
     assert.strictEqual(bridge.install(), false);        // no port -> refuses to install
+});
+
+test('the page-visible object does not carry the daemon token', () => {
+    // The bridge runs in the page's own world (@grant none), so anything on
+    // window.__passkeyBridge is readable by the site. CONFIG holds the loopback token;
+    // exposing it let any page list and delete the user's passkeys (issue #26).
+    const { bridge, window } = loadBridge(CFG, () => ({}));
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(bridge, 'CONFIG'), false);
+    assert.strictEqual(bridge.CONFIG, undefined);
+    assert.strictEqual(JSON.stringify(Object.keys(bridge)).includes(CFG.token), false);
+    // The raw request helper (which attaches the token) is not exported either, and the
+    // bridge still installs: it needs the config, the page does not.
+    assert.strictEqual(bridge.brokerRequest, undefined);
+    assert.strictEqual(bridge.install(), true);
 });
 
 test('the platform-authenticator probes are answered', async () => {

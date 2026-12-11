@@ -77,9 +77,41 @@ function loadBridge(config, handler, opts) {
         }
     }
 
+    // The popup transport: window.open returns a stand-in for the ceremony window, and the
+    // message bus lets a test play both sides of the postMessage handshake.
+    const popups = [];
+    const listeners = [];
+    class FakePopup {
+        constructor(url, name, features) {
+            this.url = url; this.name = name; this.features = features;
+            this.sent = []; this.closed = false;
+        }
+        postMessage(message) { this.sent.push(message); }
+        close() { this.closed = true; }
+    }
+    function deliver(source, data) {
+        for (const fn of listeners.slice()) { fn({ source, data }); }
+    }
+
     const windowObj = {
         location: { origin: 'https://' + (opts.host || 'example.com'),
                     hostname: opts.host || 'example.com' },
+        open: function (url, name, features) {
+            if (opts.popupBlocked) { return null; }
+            const popup = new FakePopup(url, name, features);
+            popups.push(popup);
+            return popup;
+        },
+        addEventListener: function (type, fn) { if (type === 'message') { listeners.push(fn); } },
+        removeEventListener: function (type, fn) {
+            if (type !== 'message') { return; }
+            const at = listeners.indexOf(fn);
+            if (at >= 0) { listeners.splice(at, 1); }
+        },
+        // Timers are node's own, unref'd: a test that leaves a deadline pending must not hold
+        // the runner open for the three seconds the ceremony window gets to say hello.
+        setTimeout: function (fn, ms) { const t = setTimeout(fn, ms); if (t.unref) { t.unref(); } return t; },
+        clearTimeout: function (t) { clearTimeout(t); },
         PublicKeyCredential: opts.noPublicKeyCredential ? undefined
             // The statics are own function properties of the constructor, as the engine has them;
             // the bridge swaps them in place (Proxy-wrapped, so they still look native).
@@ -110,7 +142,7 @@ function loadBridge(config, handler, opts) {
     // install() runs at load and may probe /health; keep those out of the per-test assertions.
     const initial = requests.slice();
     requests.length = 0;
-    return { bridge: sandbox.window.__passkeyBridge, requests, initial,
+    return { bridge: sandbox.window.__passkeyBridge, requests, initial, popups, deliver,
              navigator: sandbox.window.navigator, window: sandbox.window };
 }
 
@@ -351,13 +383,23 @@ test('install() backs off when navigator.credentials cannot do create/get', () =
     assert.strictEqual(navigator.credentials.create, undefined);
 });
 
-test('the platform-authenticator statics are only claimed when the daemon answers', () => {
+test('a baked-in port is enough to claim the platform authenticator, a refused probe is not fatal', () => {
+    // The engine ships these statics resolving false, and claiming a platform authenticator the
+    // broker cannot serve steers a sign-in into a ceremony that fails. What changed: the direct
+    // probe failing no longer means "cannot serve" — on a page whose policy refuses the loopback
+    // origin it means "serve it through the popup" — so the honest criterion is whether a daemon
+    // was listening when this script was rendered. `bin/bridge_build.py` writes port 0 otherwise,
+    // and install() returns false for port 0.
     const { window } = loadBridge(CFG, (req) => req.url.endsWith('/health')
         ? { status: 500, body: { ok: false } } : { body: {} });
-    // The engine does ship these statics (resolving false). With no daemon reachable we must
-    // leave them alone rather than claim a platform authenticator we cannot serve.
     return window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
-        .then((v) => assert.strictEqual(v, false, 'must stay false when the daemon is unreachable'));
+        .then((v) => assert.strictEqual(v, true, 'a rendered port means a daemon was there'));
+});
+
+test('no rendered port claims nothing', () => {
+    const { window } = loadBridge({ port: 0, token: '', build: '' }, () => ({}));
+    return window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+        .then((v) => assert.strictEqual(v, false));
 });
 
 test('probeHealthy is false without a configured port', () => {
@@ -541,32 +583,66 @@ test('get() reaches the broker for a baked host with no probe at all', async () 
     assert.strictEqual(requests.filter((r) => r.url.endsWith('/authenticate')).length, 1);
 });
 
-test('a strict CSP still decides against native WebAuthn, because native cannot work either', () => {
-    // The baked lists only say "the bridge MAY operate on this host". Whether it CAN is the
-    // page's own probe: a CSP that forbids the loopback origin refuses every request, alive
-    // daemon or not. Such a page gets the explainer (see the next test) instead of being left
-    // native, because native is a promise that never settles in this browser.
+test('a strict CSP switches the bridge to the popup transport instead of refusing', () => {
+    // The baked lists only say "the bridge MAY operate on this host". Whether the page can reach
+    // the daemon DIRECTLY is the page's own probe — and on github.com it is refused, because
+    // `connect-src` does not name the loopback origin. That is not a dead end any more: the
+    // policy governs the requests a document makes, not the documents a page opens, so the
+    // ceremony goes through a page the daemon serves. Being left native is not an option either
+    // — qutebrowser 3.7 has no WebAuthn of its own, so a native ceremony never settles.
     const { bridge, navigator } = loadBridge(BAKED, () => ({}), { csp: true });
     assert.strictEqual(bridge.siteFlags().install, true, 'the baked policy does allow the host');
     assert.strictEqual(bridge.probeHealthy(), false, 'the page probe is refused');
-    assert.strictEqual(bridge.daemonReachable(), false, 'so the daemon is not reachable from here');
-    assert.strictEqual(bridge.install(), true, 'the page is patched to explain, not left silent');
+    assert.strictEqual(bridge.install(), true, 'the page is patched, not left silent');
+    assert.strictEqual(bridge.transport(), 'popup', 'and the transport follows the probe');
     assert.doesNotMatch(String(navigator.credentials.create), /nativeCreate/);
 });
 
-test('a page whose loopback origin a CSP blocks is refused immediately, not left hanging', async () => {
-    // The earlier rule left such a page native, on the theory that the engine could still drive a
-    // security key. It cannot: qutebrowser 3.7 has no WebAuthn at all, so a native ceremony never
-    // settles and the page waits in silence. A refusal that names the reason is the only outcome
-    // this page can be told about.
-    const { bridge, navigator, requests } = loadBridge(BAKED, () => ({}), { csp: true });
-    assert.strictEqual(bridge.install(), true, 'the page is patched to explain, not left silent');
-    const settled = await navigator.credentials.create({ publicKey: {
-        challenge: new Uint8Array([1]), rp: { id: 'example.com' } } })
+test('the popup carries the request, and the token never rides in its URL', async () => {
+    const { bridge, navigator, popups, deliver } = loadBridge(BAKED, () => ({}), { csp: true });
+    const pending = navigator.credentials.get({ publicKey: {
+        challenge: new Uint8Array([1]), rpId: 'example.com' } });
+    await Promise.resolve();            // get() reaches brokerRequest on a microtask
+    assert.strictEqual(popups.length, 1, 'one ceremony window');
+    assert.match(popups[0].url, /^http:\/\/127\.0\.0\.1:12345\/ceremony\.html$/);
+    assert.doesNotMatch(popups[0].url, /tok/, 'the token is not in the URL');
+
+    deliver(popups[0], { t: 'ready' });
+    assert.strictEqual(popups[0].sent.length, 1);
+    assert.strictEqual(popups[0].sent[0].path, '/authenticate');
+    assert.strictEqual(popups[0].sent[0].token, 'tok', 'handed over out of band, not in a URL');
+    assert.strictEqual(popups[0].sent[0].reqId.length, 32);
+
+    deliver(popups[0], { t: 'response', reqId: popups[0].sent[0].reqId, data: { ok: true,
+        backend: 'token', credential: { id: 'cid', rawId: 'cid', type: 'public-key',
+            response: { clientDataJSON: 'eA', authenticatorData: 'eQ', signature: 'eg' } } } });
+    const cred = await pending;
+    assert.strictEqual(cred.id, 'cid');
+    assert.strictEqual(popups[0].closed, true, 'the window closes itself');
+});
+
+test('a message from anywhere but the ceremony window is ignored', async () => {
+    const { navigator, popups, deliver } = loadBridge(BAKED, () => ({}), { csp: true });
+    const pending = navigator.credentials.get({ publicKey: {
+        challenge: new Uint8Array([1]), rpId: 'example.com' } });
+    await Promise.resolve();
+    deliver({}, { t: 'ready' });                                    // not the popup
+    assert.strictEqual(popups[0].sent.length, 0, 'a foreign "ready" must not receive the token');
+    deliver(popups[0], { t: 'response', reqId: 'x', data: { ok: true, credential: {} } });
+    assert.strictEqual(popups[0].closed, false, 'a foreign response must not settle the promise');
+    deliver(popups[0], { t: 'ready' });
+    deliver(popups[0], { t: 'response', reqId: popups[0].sent[0].reqId, data: { ok: true,
+        backend: 'token', credential: { id: 'ok', rawId: 'ok', type: 'public-key',
+            response: { clientDataJSON: 'eA', authenticatorData: 'eQ', signature: 'eg' } } } });
+    assert.strictEqual((await pending).id, 'ok');
+});
+
+test('a blocked ceremony window is named as such', async () => {
+    const { navigator } = loadBridge(BAKED, () => ({}), { csp: true, popupBlocked: true });
+    const settled = await navigator.credentials.get({ publicKey: {
+        challenge: new Uint8Array([1]), rpId: 'example.com' } })
         .then(() => 'resolved', (e) => 'rejected: ' + e.message);
-    assert.match(settled, /blocks the local passkey broker/);
-    assert.strictEqual(requests.filter((r) => r.url.endsWith('/register')).length, 0,
-                       'no ceremony is sent where it cannot arrive');
+    assert.match(settled, /blocked the sign-in window/);
 });
 
 test('with a CSP but no baked policy the bridge falls back to probing, as before', () => {

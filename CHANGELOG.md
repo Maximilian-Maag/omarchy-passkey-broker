@@ -11,6 +11,16 @@
   with mode 0600 like every other token-bearing file here, instead of the caller's umask (#26).
 
 ### Added
+- **A page whose Content-Security-Policy refuses the loopback origin can complete a ceremony.**
+  github.com and stripe.com send `connect-src` without the broker's origin, so every XHR from
+  those pages fails with `NetworkError` while the daemon is running — measured on github.com.
+  Such a page used to get an explainer that refused the ceremony. It now installs and routes each
+  request through `/ceremony.html`, a page the daemon serves: the request is made from the
+  daemon's own origin and the answer returns over `postMessage`. The window accepts only the two
+  ceremony routes, only from the page that opened it, and the broker token travels in the
+  `postMessage` rather than a URL, so the daemon still answers `403` to a page that opens it
+  without one. The attempt adds a window that opens and closes itself; where a browser blocks it,
+  the failure names that instead of hanging.
 - **The daemon logs one line per request, so "the button did nothing" can be told apart from "the
   page never asked".** Every route answers with a code but said nothing about it, and the refusal
   case (`403`) and the silent case (no request at all) looked identical in the journal — which is
@@ -18,7 +28,6 @@
   to stderr (the journal): method, route, host, status. Nothing else: the query string is dropped
   except `host`, and the token only ever travels in a header, so no secret can reach the log.
 
-### Fixed
 - **`tools/run_tests.sh` runs every python stage under an interpreter that has the runtime
   dependencies.** The script hard-coded `python3`, but `cryptography` and `fido2` are installed into
   the plugin venv (`~/.local/share/omarchy-passkey-broker/venv`) — so on the machine the plugin is
@@ -27,6 +36,13 @@
   now resolves `$PYTHON`, then the installed venv, then the PATH's `python3`, and names the choice in
   its output; `tests/shell/test_run_tests_interpreter.sh` fails against the old script with a PATH
   stub that refuses to run.
+- **Reinstalling no longer leaves a disabled bridge.** `install.sh` restarts the daemon and then
+  renders the userscript with the port it is *listening* on — but a restart returns before the
+  process has bound its port, so the render found no daemon and wrote port 0, which the bridge
+  reads as "no broker" and switches itself off. Every passkey then did nothing, on a machine whose
+  install had just reported success; the give-away was `passkey-bridge-build: bridge disabled (no
+  daemon running)` in the installer's own output. The installer now waits for the daemon to
+  answer, up to ten seconds, before rendering.
 - **The token PIN is entered into a masked field.** The menu's input mode draws what is typed, and
   it is the only prompt a bare session has, so the PIN sat readable on screen for as long as it
   took to type. The prompt now passes `--password`, which the shell gained in
